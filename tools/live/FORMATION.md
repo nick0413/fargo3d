@@ -1,0 +1,102 @@
+# Educational dust and planetesimal demo
+
+This demo connects the four-fluid `fargo_multifluid` solver to the existing
+browser viewer. It is an illustrative model, with accelerated parameters, not
+a scientific prediction of planet formation. The solver uses float64; the
+multifluid build and demo currently require a serial, 2D cylindrical setup.
+
+## Build and launch
+
+From the repository root, build the multifluid GPU executable and the UI:
+
+```bash
+make clean
+make SETUP=fargo_multifluid PARALLEL=0 GPU=1 BIGMEM=1
+tools/live/build_web.sh
+FARGO_WEB_DIR="$PWD/tools/live/web/dist" tools/live/formation_demo.sh start
+```
+
+Use `tools/live/formation_demo.sh stop` to stop that demo. It writes separate
+run directories beneath `~/fargo-bench/formation-demo`, not in the checkout.
+The viewer is at `http://127.0.0.1:8088/`. A default laptop install can use
+the desktop Start and Stop launchers. Starting a new run replaces the relay's
+in-memory recording; output directories and logs are kept on disk. If a demo
+is already running, start opens its viewer instead of replacing it.
+
+The repository's [installation guide](../../INSTALL.md) describes general
+prerequisites. On the configured laptop, the float64 CUDA toolchain is in
+`~/miniconda3/envs/fargo3d`; see the local toolchain instructions before
+building. `make clean` is required before a precision change because not all
+reduction objects track the setup flags. The default demo launcher expects a
+prebuilt viewer in `~/fargo-bench/formation-viewer`; `FARGO_WEB_DIR` overrides
+it as above. On the laptop without node/npm, `build_local_view.py` can adapt
+its specific existing original viewer bundle, but requires that bundle and is
+not a general replacement for a normal source build.
+
+## What happens
+
+The setup starts with one configured planet. At each coarse step the formation
+rule searches dust 1 for the strongest cell at least 1.25 times its radial
+row's azimuthal mean, separated from existing planets by at least 0.14 code
+length units. A qualifying peak must exist for three consecutive coarse steps;
+it need not be the same peak each time. Once the three-step condition is met,
+further qualifying peaks can produce additional births on successive steps;
+the counter resets only when no qualifying peak exists. At most ten additional
+planetesimals can form, at most one per coarse step. Each begins at the selected peak and
+receives the mass and weighted momentum of the dust removed within a 0.07
+radius. Bodies subsequently grow from nearby dust using the same accelerated
+sink. The event ledger is `output/formation.dat` in the run directory.
+
+Defaults can be changed before launch using `FARGO_FORMATION_THRESHOLD`,
+`FARGO_FORMATION_RADIUS`, and `FARGO_FORMATION_RATE` (default 1.25, 0.07,
+0.5 respectively). This is a scripted threshold and sink, not self-gravity
+or a resolved particle-collapse model. The sink approximates velocity on a
+staggered grid and relocates mass to a point, so it is not an exact
+angular-momentum-conserving model.
+
+Formation mode also enables softened Barnes–Hut gravity between all planet
+bodies, including the initial planet. It replaces their usual direct
+planet-to-planet term and overrides their `FeelOthers` flags in formation mode.
+For cadence, settings and approximation limits see
+[planet gravity](../../contract/planet-gravity.md). Bodies do not collide or
+merge, and formation-mode restart/seek from a solver checkpoint is unsupported.
+
+## Viewer and recording
+
+Choose gas or one of three dust densities; the linked radial profile and flow
+arrows follow the selection. The gas and dust fields have separate palettes.
+The second color bar maps planet mass logarithmically from 10⁻⁹ to 10⁻³
+stellar masses, clamping colors outside that interval. The optional dashed
+orbits are instantaneous two-body estimates, not past or predicted paths.
+Planet-following and inertial displays rotate all layers consistently.
+Menus render within the page and support keyboard activation and Escape.
+
+The simulation sends v3 frames with float32 fields and float64 planet state;
+see [the v3 stream contract](../../contract/fargo-formation-v3.md). The relay
+stores fields in scaled float16 and reconstructs float32 for the browser;
+planet data stays float64. Scaling reduces, but cannot eliminate, underflow
+or rounding. Frames are retained until the default 60-reference-orbit limit
+or 3 GiB field-buffer budget, when the simulation pauses. Frames can still be
+skipped if the nonblocking producer encounters sustained backpressure, so the
+buffer is not guaranteed to contain every emitted interval. Clear and truncate
+are explicit destructive buffer actions; restarting clears the RAM recording.
+
+## Checks
+
+From the repository root, with the multifluid GPU binary built:
+
+```bash
+python3 tests/test_formation.py
+python3 tests/test_formation_gravity.py
+FARGO_TEST_FORMATION=1 python3 tests/test_control_multifluid.py
+python3 tests/test_live_f16.py
+python3 tests/test_live_buffer.py
+gcc -O2 -std=c11 -Isrc tests/test_planet_tree.c src/planet_tree.c -lm -o /tmp/test-planet-tree
+/tmp/test-planet-tree
+```
+
+Set `FARGO_TEST_BIN` to use a binary outside the checkout. The GPU tests use
+temporary directories. `tests/test_dropdowns.py` additionally needs a running
+viewer with at least one frame and headless Firefox; set `FARGO_TEST_BROWSER`
+to the Vivaldi executable to exercise that browser instead. The tests do not
+establish scientific fidelity or accuracy for all encounter configurations.

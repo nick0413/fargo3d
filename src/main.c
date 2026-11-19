@@ -13,6 +13,10 @@ void ControlCoarseDone(void);
 void AccretionInit(void);
 void AccretionStep(real dt);
 void AccretionCoarse(void);
+void FormationInit(void);
+void FormationCoarse(real elapsed);
+void FormationGravityBegin(real dt);
+void FormationGravityEnd(real dt);
 
 int   begin_i = 0, NbRestart = 0;
 int   InnerOutputCounter=0, StillWriteOneOutput;
@@ -330,6 +334,7 @@ if (*SPACING=='N'){
   
   ControlInit();
   AccretionInit();
+  FormationInit();
 
   for (i = begin_i; i<=NTOT; i++) { // MAIN LOOP
     if (NINTERM * (TimeStep = (i / NINTERM)) == i) {
@@ -366,6 +371,7 @@ if (*SPACING=='N'){
     if (i==NTOT)
       break;
     
+    FormationGravityBegin(DT);
     dtemp = 0.0;
     
     while (dtemp<DT) { // DT LOOP
@@ -475,6 +481,8 @@ if (*SPACING=='N'){
     if (ThereArePlanets) {
       WritePlanetSystemFile(TimeStep, YES);
       AccretionCoarse();   /* sink applied once per coarse step, before the orbit advance */
+      FormationCoarse(DT);
+      FormationGravityEnd(DT);
       SolveOrbits (Sys);
     }
   }

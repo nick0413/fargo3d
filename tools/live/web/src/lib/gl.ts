@@ -3,7 +3,7 @@
 // texelFetch with a hand-written bilinear tap avoids needing OES_texture_float_linear, so this
 // works on any WebGL2 implementation including software rasterisers.
 
-import { Frame, Range, cmap, RMIN, RMAX } from './fargo'
+import { Frame, Range, cmap, displayRotation, RMIN, RMAX } from './fargo'
 
 const EXT = 2.62
 
@@ -90,16 +90,21 @@ export function createGL(canvas: HTMLCanvasElement): GLRenderer | null {
   gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
 
   // colour lookup table, 256 x 1 RGBA8
-  const lut = new Uint8Array(256 * 4)
-  for (let i = 0; i < 256; i++) {
-    const c = cmap(i / 255)
-    lut[i * 4] = c[0]; lut[i * 4 + 1] = c[1]; lut[i * 4 + 2] = c[2]; lut[i * 4 + 3] = 255
+  const makeLut = (dust: boolean) => {
+    const lut = new Uint8Array(256 * 4)
+    for (let i = 0; i < 256; i++) {
+      const c = cmap(i / 255, dust)
+      lut[i * 4] = c[0]; lut[i * 4 + 1] = c[1]; lut[i * 4 + 2] = c[2]; lut[i * 4 + 3] = 255
+    }
+    return lut
   }
+  const luts = [makeLut(false), makeLut(true)]
+  let currentLut = 0
   const lutTex = gl.createTexture()
   gl.activeTexture(gl.TEXTURE1)
   gl.bindTexture(gl.TEXTURE_2D, lutTex)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lut)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, luts[0])
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
@@ -130,6 +135,13 @@ export function createGL(canvas: HTMLCanvasElement): GLRenderer | null {
     draw(f: Frame, o: GLOpts, range: Range, fieldIdx: number) {
       const data = f.fields[Math.min(fieldIdx, f.nfields - 1)]
       if (!data) return
+      const nextLut = fieldIdx >= 3 ? 1 : 0
+      if (nextLut !== currentLut) {
+        gl.activeTexture(gl.TEXTURE1)
+        gl.bindTexture(gl.TEXTURE_2D, lutTex)
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, luts[nextLut])
+        currentLut = nextLut
+      }
       gl.viewport(0, 0, canvas.width, canvas.height)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, fieldTex)
@@ -142,7 +154,7 @@ export function createGL(canvas: HTMLCanvasElement): GLRenderer | null {
       gl.uniform2f(U.size, f.nx, f.ny)
       gl.uniform2f(U.range, range.lo, range.hi)
       gl.uniform1i(U.scale, o.scale === 'log' ? 0 : 1)
-      gl.uniform1f(U.theta, o.frame === 'inertial' ? f.theta : 0)
+      gl.uniform1f(U.theta, displayRotation(f, o.frame))
       gl.drawArrays(gl.TRIANGLES, 0, 3)
     },
   }

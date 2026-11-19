@@ -1,11 +1,18 @@
+// Fixed logarithmic stellar-mass scale keeps colors comparable over time.
+export function planetMassColor(m: number): string {
+  const t = Math.max(0, Math.min(1, (Math.log10(Math.max(m, 1e-9)) + 9) / 6));
+  const a = [35, 211, 238], b = [255, 70, 80];
+  return `rgb(${a.map((v, i) => Math.round(v + t * (b[i] - v))).join(',')})`;
+}
+
 // FARGO3D live frame decoding and painting. Frame layout is contract v1 (80-byte header,
 // planet block, then float32 fields). Painters are imperative on purpose: the frame never
 // enters React state, it goes straight into a canvas context.
 
-export type Planet = { x: number; y: number; m: number };
+export type Planet = { x: number; y: number; z: number; vx: number; vy: number; vz: number; m: number };
 
 export type Frame = {
-  flags: number; fid: number; dropped: number;
+  version: number; flags: number; fid: number; dropped: number;
   nx: number; ny: number; nz: number; nfields: number;
   t: number; theta: number; omega: number; dt: number;
   planets: Planet[]; fields: Float32Array[]; payload: number;
@@ -17,6 +24,7 @@ export type Meta = {
   count: number; max_orbits: number; buffer_full: boolean;
   sim_stopped: boolean; sim_alive: boolean; producer: string; error?: string | null;
   recomputing?: boolean; rate?: number;
+  buffer_bytes?: number; buffer_field_dtype?: string;
 };
 
 export type Range = { lo: number; hi: number; mode: 'log' | 'linear' };
@@ -24,10 +32,55 @@ export type Range = { lo: number; hi: number; mode: 'log' | 'linear' };
 export const RMIN = 0.4;
 export const RMAX = 2.5;
 
+// The simulation grid may itself be inertial (Frame F). Rotate all layers
+// together so the first planet stays on +x in the planet-following view.
+export function displayRotation(f: Frame, mode: 'rot' | 'inertial'): number {
+  if (mode === 'inertial') return f.theta;
+  const p = f.planets[0];
+  return p && Math.hypot(p.x, p.y) > 0 ? -Math.atan2(p.y, p.x) : 0;
+}
+
+// Instantaneous two-body osculating ellipse, not a history or prediction of perturbations.
+// Planet velocities in Sys are inertial vectors expressed in the grid's rotated axes.
+export function orbitPoints(p: Planet): [number, number][] {
+  const r = Math.hypot(p.x, p.y), mu = 1 + p.m;
+  const h = p.x * p.vy - p.y * p.vx;
+  if (!(r > 0 && mu > 0 && Math.abs(h) > 1e-12)) return [];
+  const ex = p.vy * h / mu - p.x / r, ey = -p.vx * h / mu - p.y / r;
+  const ecc = Math.hypot(ex, ey), semilatus = h * h / mu;
+  if (!Number.isFinite(ecc) || ecc >= 1) return [];
+  const peri = Math.atan2(ey, ex), points: [number, number][] = [];
+  for (let i = 0; i <= 256; i++) {
+    const a = 2 * Math.PI * i / 256;
+    const rr = semilatus / (1 + ecc * Math.cos(a - peri));
+    points.push([rr * Math.cos(a), rr * Math.sin(a)]);
+  }
+  return points;
+}
+
+function drawOrbits(ctx: CanvasRenderingContext2D, f: Frame, angle: number, cx: number, cy: number, scale: number) {
+  ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 1; ctx.setLineDash([5, 4]);
+  const c = Math.cos(angle), s = Math.sin(angle);
+  for (const p of f.planets) {
+    const points = orbitPoints(p);
+    if (!points.length) continue;
+    ctx.beginPath();
+    points.forEach(([x, y], i) => {
+      const px = cx + (c * x - s * y) * scale, py = cy - (s * x + c * y) * scale;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 export function parseFrame(buf: ArrayBuffer): Frame {
+  if (buf.byteLength < 80) throw new Error('incomplete frame header');
   const dv = new DataView(buf);
   const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
   if (magic !== 'FG3D') throw new Error('bad magic: ' + magic);
+  const version = dv.getUint16(4, true);
+  if (version !== 1 && version !== 2 && version !== 3) throw new Error('unsupported frame version');
   const flags = dv.getUint16(6, true);
   const fid = dv.getUint32(8, true), dropped = dv.getUint32(12, true);
   const nx = dv.getUint32(16, true), ny = dv.getUint32(20, true), nz = dv.getUint32(24, true);
@@ -35,24 +88,31 @@ export function parseFrame(buf: ArrayBuffer): Frame {
   const t = dv.getFloat64(32, true), theta = dv.getFloat64(40, true);
   const omega = dv.getFloat64(48, true), dt = dv.getFloat64(56, true);
   const npl = dv.getUint32(64, true), payload = dv.getUint32(68, true);
+  if ((version === 2 && nfields !== 6) || (version === 3 && nfields !== 12) || payload !== nx * ny * nfields * 4 ||
+      buf.byteLength !== 80 + npl * 56 + payload) throw new Error('invalid frame length or fields');
   const planets: Planet[] = [];
   for (let p = 0; p < npl; p++) {
     const b = 80 + p * 56;
-    planets.push({ x: dv.getFloat64(b, true), y: dv.getFloat64(b + 8, true), m: dv.getFloat64(b + 48, true) });
+    planets.push({ x: dv.getFloat64(b, true), y: dv.getFloat64(b + 8, true), z: dv.getFloat64(b + 16, true), vx: dv.getFloat64(b + 24, true), vy: dv.getFloat64(b + 32, true), vz: dv.getFloat64(b + 40, true), m: dv.getFloat64(b + 48, true) });
   }
   const off = 80 + npl * 56, ncell = nx * ny, fields: Float32Array[] = [];
   for (let f = 0; f < nfields; f++) fields.push(new Float32Array(buf, off + f * ncell * 4, ncell));
-  return { flags, fid, dropped, nx, ny, nz, nfields, t, theta, omega, dt, planets, fields, payload };
+  return { version, flags, fid, dropped, nx, ny, nz, nfields, t, theta, omega, dt, planets, fields, payload };
 }
 
-const STOPS: number[][] = [
+const DUST_STOPS: number[][] = [
+  [68, 1, 84], [72, 40, 120], [62, 74, 137], [49, 104, 142], [38, 130, 142],
+  [31, 158, 137], [53, 183, 121], [109, 205, 89], [180, 222, 44], [253, 231, 37],
+];
+const GAS_STOPS: number[][] = [
   [0, 3, 7], [22, 11, 57], [66, 10, 104], [106, 23, 110], [147, 38, 103],
   [188, 55, 84], [221, 81, 58], [243, 120, 25], [252, 165, 10], [252, 255, 164],
 ];
 
-export function cmap(x: number): number[] {
-  const t = Math.max(0, Math.min(0.9999, x)) * (STOPS.length - 1);
-  const i = Math.floor(t), f = t - i, a = STOPS[i], b = STOPS[i + 1] || STOPS[i];
+export function cmap(x: number, dust = false): number[] {
+  const stops = dust ? DUST_STOPS : GAS_STOPS;
+  const t = Math.max(0, Math.min(0.9999, x)) * (stops.length - 1);
+  const i = Math.floor(t), f = t - i, a = stops[i], b = stops[i + 1] || stops[i];
   return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
 }
 
@@ -99,18 +159,19 @@ type DiscLUT = {
 };
 
 let LUT: DiscLUT | null = null;
-let CMBUF: Uint32Array | null = null;
+const CMBUF: (Uint32Array | null)[] = [null, null];
 let RANGE: { lo: number; hi: number } = { lo: 0, hi: 1 };
 const OFF = document.createElement('canvas');
 
-function colormapTable(): Uint32Array {
-  if (CMBUF) return CMBUF;
+function colormapTable(dust: boolean): Uint32Array {
+  const key = Number(dust);
+  if (CMBUF[key]) return CMBUF[key]!;
   const t = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
-    const c = cmap(i / 255).map((v) => Math.round(v));
+    const c = cmap(i / 255, dust).map((v) => Math.round(v));
     t[i] = (255 << 24) | (c[2] << 16) | (c[1] << 8) | c[0];   // little-endian RGBA
   }
-  CMBUF = t;
+  CMBUF[key] = t;
   return t;
 }
 
@@ -154,7 +215,7 @@ function buildLUT(W: number, H: number, nx: number, ny: number): DiscLUT {
 
 export function paintDisc(
   ctx: CanvasRenderingContext2D, f: Frame,
-  opts: { frame: 'rot' | 'inertial'; scale: 'log' | 'linear'; field: number; arrows: boolean; showGrid: boolean },
+  opts: { frame: 'rot' | 'inertial'; scale: 'log' | 'linear'; field: number; arrows: boolean; showGrid: boolean; orbits: boolean },
 ): Range {
   const W = ctx.canvas.width, H = ctx.canvas.height;
   const SCL = W / (2 * 2.62), CX = W / 2, CY = H / 2;
@@ -165,7 +226,7 @@ export function paintDisc(
 
   const tf = opts.scale === 'log' ? (v: number) => Math.log10(v) : (v: number) => v;
   const lut = buildLUT(W, H, nx, ny);
-  const cm = colormapTable();
+  const cm = colormapTable(opts.field >= 3);
 
   // percentile range over the actual samples
   let lo = Infinity, hi = -Infinity;
@@ -216,11 +277,11 @@ export function paintDisc(
   const octx = OFF.getContext('2d')!;
   octx.putImageData(lut.img, 0, 0);
 
-  // inertial view = rotate the rotating-frame image by theta about the centre
-  if (opts.frame === 'inertial') {
+  const dth = displayRotation(f, opts.frame);
+  if (dth !== 0) {
     ctx.save();
     ctx.translate(CX, CY);
-    ctx.rotate(-f.theta);
+    ctx.rotate(-dth);
     ctx.translate(-CX, -CY);
     ctx.drawImage(OFF, 0, 0);
     ctx.restore();
@@ -228,12 +289,12 @@ export function paintDisc(
     ctx.drawImage(OFF, 0, 0);
   }
 
-  const dth = opts.frame === 'inertial' ? f.theta : 0;
   const shift = ((dth % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
   const dphi = (2 * Math.PI) / nx, dr = (RMAX - RMIN) / ny;
 
-  if (opts.arrows && f.nfields >= 3) {
-    const vx = f.fields[1], vy = f.fields[2], mean = new Float64Array(ny);
+  if (opts.arrows && f.nfields >= 3 && (opts.field < 3 || f.version >= 3)) {
+    const vi = opts.field >= 3 ? 6 + 2 * (opts.field - 3) : 1;
+    const vx = f.fields[vi], vy = f.fields[vi + 1], mean = new Float64Array(ny);
     for (let j = 0; j < ny; j++) {
       let s = 0;
       for (let i = 0; i < nx; i++) s += vx[j * nx + i];
@@ -251,7 +312,7 @@ export function paintDisc(
       const r = RMIN + (j + 0.5) * dr;
       for (let i = 0; i < nx; i += 12) {
         const phi = -Math.PI + (i + 0.5) * dphi + shift;
-        const pr = vx[j * nx + i] - mean[j], pt = vy[j * nx + i];
+        const pr = vy[j * nx + i], pt = vx[j * nx + i] - mean[j];
         const scl = 34 / vmax;
         const x0 = CX + Math.cos(phi) * r * SCL, y0 = CY - Math.sin(phi) * r * SCL;
         const ux = Math.cos(phi) * pr - Math.sin(phi) * pt;
@@ -275,12 +336,13 @@ export function paintDisc(
     }
   }
 
+  if (opts.orbits) drawOrbits(ctx, f, dth, CX, CY, SCL);
   for (const p of f.planets) {
     const c = Math.cos(dth), s = Math.sin(dth);
     const wx = c * p.x - s * p.y, wy = s * p.x + c * p.y;
     ctx.beginPath();
     ctx.arc(CX + wx * SCL, CY - wy * SCL, 5, 0, 2 * Math.PI);
-    ctx.fillStyle = '#fbbf24';
+    ctx.fillStyle = planetMassColor(p.m);
     ctx.fill();
     ctx.strokeStyle = '#05070a';
     ctx.lineWidth = 1.5;
@@ -300,13 +362,13 @@ export function paintDisc(
   return { lo, hi, mode: opts.scale };
 }
 
-export function paintCbar(ctx: CanvasRenderingContext2D, range: Range | null) {
+export function paintCbar(ctx: CanvasRenderingContext2D, range: Range | null, dust = false) {
   const w = ctx.canvas.width, h = ctx.canvas.height, y0 = 4, bh = 14;
   ctx.clearRect(0, 0, w, h);
   if (!range) return;
   const g = ctx.createLinearGradient(0, 0, w, 0);
   for (let i = 0; i <= 10; i++) {
-    const k = cmap(i / 10).map((v) => Math.round(v));
+    const k = cmap(i / 10, dust).map((v) => Math.round(v));
     g.addColorStop(i / 10, `rgb(${k.join(',')})`);
   }
   ctx.fillStyle = g;
@@ -435,18 +497,19 @@ export function computeRange(f: Frame, fieldIdx: number, scale: 'log' | 'linear'
 
 export function paintOverlay(
   ctx: CanvasRenderingContext2D, f: Frame,
-  opts: { frame: 'rot' | 'inertial'; arrows: boolean; showGrid: boolean },
+  opts: { frame: 'rot' | 'inertial'; arrows: boolean; showGrid: boolean; field: number; orbits: boolean },
 ) {
   const W = ctx.canvas.width, H = ctx.canvas.height;
   const SCL = W / (2 * 2.62), CX = W / 2, CY = H / 2;
   const nx = f.nx, ny = f.ny;
-  const dth = opts.frame === 'inertial' ? f.theta : 0;
+  const dth = displayRotation(f, opts.frame);
   const shift = ((dth % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
   const dphi = (2 * Math.PI) / nx, dr = (RMAX - RMIN) / ny;
   ctx.clearRect(0, 0, W, H);
 
-  if (opts.arrows && f.nfields >= 3) {
-    const vx = f.fields[1], vy = f.fields[2], mean = new Float64Array(ny);
+  if (opts.arrows && f.nfields >= 3 && (opts.field < 3 || f.version >= 3)) {
+    const vi = opts.field >= 3 ? 6 + 2 * (opts.field - 3) : 1;
+    const vx = f.fields[vi], vy = f.fields[vi + 1], mean = new Float64Array(ny);
     for (let j = 0; j < ny; j++) {
       let s = 0;
       for (let i = 0; i < nx; i++) s += vx[j * nx + i];
@@ -462,7 +525,7 @@ export function paintOverlay(
       const r = RMIN + (j + 0.5) * dr;
       for (let i = 0; i < nx; i += 12) {
         const phi = -Math.PI + (i + 0.5) * dphi + shift;
-        const pr = vx[j * nx + i] - mean[j], pt = vy[j * nx + i];
+        const pr = vy[j * nx + i], pt = vx[j * nx + i] - mean[j];
         const scl = 34 / vmax;
         const x0 = CX + Math.cos(phi) * r * SCL, y0 = CY - Math.sin(phi) * r * SCL;
         const ux = Math.cos(phi) * pr - Math.sin(phi) * pt;
@@ -496,12 +559,13 @@ export function paintOverlay(
     }
   }
 
+  if (opts.orbits) drawOrbits(ctx, f, dth, CX, CY, SCL);
   for (const p of f.planets) {
     const c = Math.cos(dth), s = Math.sin(dth);
     const wx = c * p.x - s * p.y, wy = s * p.x + c * p.y;
     ctx.beginPath();
     ctx.arc(CX + wx * SCL, CY - wy * SCL, 5, 0, 2 * Math.PI);
-    ctx.fillStyle = '#fbbf24';
+    ctx.fillStyle = planetMassColor(p.m);
     ctx.fill();
     ctx.strokeStyle = '#05070a';
     ctx.lineWidth = 1.5;
@@ -509,8 +573,8 @@ export function paintOverlay(
   }
 }
 
-export function radialProfile(f: Frame): { r: number; sigma: number; vres: number }[] {
-  const nx = f.nx, ny = f.ny, d = f.fields[0];
+export function radialProfile(f: Frame, fieldIdx = 0): { r: number; sigma: number; vres: number }[] {
+  const nx = f.nx, ny = f.ny, d = f.fields[fieldIdx >= 3 ? fieldIdx : 0];
   const out: { r: number; sigma: number; vres: number }[] = [];
   const vx = f.nfields >= 3 ? f.fields[1] : null;
   const vy = f.nfields >= 3 ? f.fields[2] : null;

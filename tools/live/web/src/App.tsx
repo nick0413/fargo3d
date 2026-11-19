@@ -41,6 +41,35 @@ const btn = (a = false) =>
      : 'border-slate-700 bg-slate-800/60 text-slate-200 hover:border-emerald-400/60 hover:text-emerald-300')
 const sel = 'rounded-lg border border-slate-700 bg-slate-800/60 px-2 py-1.5 text-xs text-slate-200'
 
+type MenuOption = { value: string; label: string; disabled?: boolean }
+function Dropdown({ value, options, onChange, label }: {
+  value: string; options: MenuOption[]; onChange: (value: string) => void; label: string
+}) {
+  const ref = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    const close = (event: PointerEvent) => {
+      if (ref.current && !ref.current.contains(event.target as Node)) ref.current.open = false
+    }
+    document.addEventListener('pointerdown', close)
+    return () => document.removeEventListener('pointerdown', close)
+  }, [])
+  const selected = options.find(option => option.value === value)
+  return <details ref={ref} className="relative inline-block" onKeyDown={(event) => {
+    if (event.key === 'Escape') { ref.current!.open = false; ref.current!.querySelector('summary')?.focus() }
+  }}>
+    <summary aria-label={label} className={sel} style={{listStyle: 'none', cursor: 'pointer', whiteSpace: 'nowrap'}}>
+      {selected?.label}<span aria-hidden="true"> ▾</span>
+    </summary>
+    <div role="menu" aria-label={label} style={{position:'absolute', zIndex:100, top:'100%', left:0, minWidth:'100%',
+      background:'#1e293b', border:'1px solid #475569', borderRadius:8, padding:4, boxShadow:'0 8px 20px #0009'}}>
+      {options.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === value}
+        disabled={option.disabled} style={{display:'block', width:'100%', textAlign:'left', padding:'6px 8px',
+          whiteSpace:'nowrap', color:option.disabled ? '#64748b' : '#e2e8f0', fontSize:12, cursor:option.disabled ? 'default' : 'pointer'}}
+        onClick={() => { ref.current!.open = false; onChange(option.value) }}>{option.label}</button>)}
+    </div>
+  </details>
+}
+
 function ProfilePlot({ data }: { data: ProfilePoint[] }) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -96,6 +125,7 @@ export default function App() {
   const [frameMode, setFrameMode] = useState<'rot' | 'inertial'>('rot')
   const [arrows, setArrows] = useState(false)
   const [grid, setGrid] = useState(false)
+  const [orbits, setOrbits] = useState(false)
   const [fieldIdx, setFieldIdx] = useState(0)
   const [profile, setProfile] = useState<ProfilePoint[]>([])
   const [renderer, setRenderer] = useState<'webgl' | 'canvas2d'>('webgl')
@@ -111,13 +141,13 @@ export default function App() {
   const lastFetchMs = useRef(0)
   const rateHist = useRef<[number, number][]>([])
   const lastProfAt = useRef(0)
-  const opts = useRef({ frameMode: 'rot' as 'rot' | 'inertial', cscale: 'log' as 'log' | 'linear', fieldIdx: 0, arrows: false, grid: false })
+  const opts = useRef({ frameMode: 'rot' as 'rot' | 'inertial', cscale: 'log' as 'log' | 'linear', fieldIdx: 0, arrows: false, grid: false, orbits: false })
   const ctl = useRef({ playing: false, follow: true, dir: 1, fps: 3 })
   const [, bump] = useReducer((x: number) => x + 1, 0)
   const lastBump = useRef(0)
 
   useEffect(() => { ctl.current = { playing, follow, dir, fps } }, [playing, follow, dir, fps])
-  useEffect(() => { opts.current = { frameMode, cscale, fieldIdx, arrows, grid } }, [frameMode, cscale, fieldIdx, arrows, grid])
+  useEffect(() => { opts.current = { frameMode, cscale, fieldIdx, arrows, grid, orbits } }, [frameMode, cscale, fieldIdx, arrows, grid, orbits])
 
   useEffect(() => {
     if (!glCanvas.current) return
@@ -132,7 +162,7 @@ export default function App() {
     const f = cur.current
     if (!f) return
     try {
-      const o = { frame: opts.current.frameMode, scale: opts.current.cscale, arrows: opts.current.arrows, showGrid: opts.current.grid }
+      const o = { frame: opts.current.frameMode, scale: opts.current.cscale, arrows: opts.current.arrows, showGrid: opts.current.grid, field: opts.current.fieldIdx, orbits: opts.current.orbits }
       const ov = ovCanvas.current?.getContext('2d')
       if (glRef.current) {
         const range = computeRange(f, opts.current.fieldIdx, o.scale)
@@ -140,14 +170,14 @@ export default function App() {
         glRef.current.draw(f, o, range, opts.current.fieldIdx)
         if (ov) paintOverlay(ov, f, o)
       } else if (ov) {
-        rangeRef.current = paintDisc(ov, f, { ...o, field: opts.current.fieldIdx })
+        rangeRef.current = paintDisc(ov, f, o)
       }
       const c = cbarRef.current?.getContext('2d')
-      if (c) paintCbar(c, rangeRef.current)
+      if (c) paintCbar(c, rangeRef.current, opts.current.fieldIdx >= 3)
       const t = timeRef.current?.getContext('2d')
-      if (t) paintTimeline(t, metaRef.current, (f.t * f.omega) / (2 * Math.PI))
+      if (t) paintTimeline(t, metaRef.current, (f.t * (f.version >= 2 ? 1 : f.omega)) / (2 * Math.PI))
       const now = performance.now()
-      if (now - lastProfAt.current > PROF_MS) { lastProfAt.current = now; setProfile(radialProfile(f)) }
+      if (now - lastProfAt.current > PROF_MS) { lastProfAt.current = now; setProfile(radialProfile(f, opts.current.fieldIdx)) }
     } catch (e) { console.error('paint failed', e) }
   }, [])
 
@@ -168,9 +198,9 @@ export default function App() {
       let rate = hud.current.orbitsPerSec
       const h = rateHist.current
       if (h.length >= 2 && h[h.length - 1][1] - h[0][1] > 0.4) {
-        rate = ((h[h.length - 1][0] - h[0][0]) / (h[h.length - 1][1] - h[0][1])) * f.omega / (2 * Math.PI)
+        rate = ((h[h.length - 1][0] - h[0][0]) / (h[h.length - 1][1] - h[0][1])) * (f.version >= 2 ? 1 : f.omega) / (2 * Math.PI)
       }
-      hud.current = { t: f.t, orbit: (f.t * f.omega) / (2 * Math.PI), fid: f.fid, theta: f.theta, orbitsPerSec: rate }
+      hud.current = { t: f.t, orbit: (f.t * (f.version >= 2 ? 1 : f.omega)) / (2 * Math.PI), fid: f.fid, theta: f.theta, orbitsPerSec: rate }
       const tp = performance.now()
       paint()
       lastPaintMs.current = performance.now() - tp
@@ -207,7 +237,8 @@ export default function App() {
     return () => { alive = false }
   }, [drawAt])
 
-  useEffect(() => { paint() }, [frameMode, cscale, fieldIdx, arrows, grid, paint])
+  useEffect(() => { paint() }, [frameMode, cscale, fieldIdx, arrows, grid, orbits, paint])
+  useEffect(() => { lastProfAt.current = 0; paint() }, [fieldIdx, paint])
 
   useEffect(() => {
     let raf = 0, acc = 0, last = performance.now()
@@ -272,6 +303,7 @@ export default function App() {
     const cached = m.orbit_first != null && m.orbit_last != null
       && orbit >= m.orbit_first && orbit <= m.orbit_last
     if (!cached) {
+      if ((cur.current?.version ?? 1) >= 2) return // Formation runs cannot restart.
       setPlaying(false)
       setFollow(false)
       playIdx.current = null
@@ -322,7 +354,7 @@ export default function App() {
       <header className="flex flex-wrap items-center gap-x-7 gap-y-3 border-b border-slate-800/80 px-6 py-3">
         <h1 className="text-sm font-semibold tracking-[0.18em] text-slate-100">FARGO3D · LIVE DISK</h1>
         <Chip label="t" value={h.t.toFixed(2)} />
-        <Chip label="orbit" value={h.orbit.toFixed(2)} />
+        <Chip label={(cur.current?.version ?? 1) >= 2 ? 'reference orbit' : 'orbit'} value={h.orbit.toFixed(2)} />
         <Chip label="frame" value={String(h.fid)} />
         <Chip label="theta" value={h.theta.toFixed(3)} />
         <Chip label="buffered" value={meta ? `${meta.count} frames` : '—'} />
@@ -337,6 +369,11 @@ export default function App() {
             <canvas ref={ovCanvas} width={DISK} height={DISK} className="absolute inset-0 h-full w-full" />
           </div>
           <canvas ref={cbarRef} width={DISK} height={38} className="mt-2 block h-[38px] w-full" />
+          <div className="mt-1 px-1 text-xs text-slate-400" aria-label="Planet mass color scale">
+            <div>Planet mass (stellar masses, logarithmic)</div>
+            <div style={{height: 10, background: 'linear-gradient(to right, rgb(35,211,238), rgb(255,70,80))'}} />
+            <div className="flex justify-between"><span>≤ 10⁻⁹</span><span>10⁻⁶</span><span>≥ 10⁻³</span></div>
+          </div>
           <canvas ref={timeRef} width={DISK} height={66} onClick={seek} className="mt-1 block h-[66px] w-full cursor-pointer" />
         </Panel>
 
@@ -353,29 +390,25 @@ export default function App() {
                 {playing ? 'pause' : 'play'}
               </button>
               <button className={btn(playing && dir > 0)} onClick={() => startPlay(1)}>fwd</button>
-              <select className={sel} value={fps} onChange={(e) => setFps(Number(e.target.value))}>
-                {[1, 2, 3, 5, 10, 20, 60].map((v) => <option key={v} value={v}>{v} fps</option>)}
-              </select>
+              <Dropdown label="Playback speed" value={String(fps)} onChange={v => setFps(Number(v))}
+                options={[1, 2, 3, 5, 10, 20, 60].map(v => ({value:String(v), label:`${v} fps`}))} />
             </div>
 
+            <p className="mt-2 text-xs text-slate-400">Gas uses the original warm palette; dust uses purple to yellow. Each field is scaled independently; the colour bar shows its values.</p>
+
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <select className={sel} value={cscale} onChange={(e) => setCscale(e.target.value as 'log' | 'linear')}>
-                <option value="log">colour: log</option>
-                <option value="linear">colour: linear</option>
-              </select>
-              <select className={sel} value={frameMode} onChange={(e) => setFrameMode(e.target.value as 'rot' | 'inertial')}>
-                <option value="rot">frame: rotating</option>
-                <option value="inertial">frame: inertial</option>
-              </select>
-              <select className={sel} value={fieldIdx} onChange={(e) => setFieldIdx(Number(e.target.value))}>
-                <option value="0">field: density</option>
-                <option value="1">field: vx</option>
-                <option value="2">field: vy</option>
-              </select>
+              <Dropdown label="Colour scale" value={cscale} onChange={v => setCscale(v as 'log' | 'linear')}
+                options={[{value:'log',label:'colour: log'}, {value:'linear',label:'colour: linear'}]} />
+              <Dropdown label="Reference frame" value={frameMode} onChange={v => setFrameMode(v as 'rot' | 'inertial')}
+                options={[{value:'rot',label:'frame: planet-following'}, {value:'inertial',label:'frame: inertial'}]} />
+              <Dropdown label="Density field" value={String(fieldIdx)} onChange={v => setFieldIdx(Number(v))}
+                options={[{value:'0',label:'gas density'}, ...[1, 2, 3].map((n, i) => ({value:String(n+2),
+                  label:`dust ${n} density · St ${[0.1, 1, 10][i]}`, disabled:(cur.current?.nfields ?? 0) < 6}))]} />
             </div>
 
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button className={btn(arrows)} onClick={() => setArrows(!arrows)}>flow ⟨v⟩</button>
+              <button className={btn(orbits)} onClick={() => setOrbits(!orbits)} title="Instantaneous two-body osculating ellipses; not the recorded path">orbits</button>
               <button className={btn(grid)} onClick={() => setGrid(!grid)}>grid</button>
               <button className={btn()} onClick={simToggle}>{meta?.sim_stopped ? 'sim run' : 'sim stop'}</button>
               <button className={btn()} onClick={() => bufferAction('clear')}>clear buffer</button>
@@ -383,6 +416,8 @@ export default function App() {
                 truncate at playhead
               </button>
             </div>
+            {orbits && <p className="mt-2 text-xs text-slate-400">Dashed lines show instantaneous two-body orbit estimates, not recorded paths.</p>}
+            {arrows && fieldIdx >= 3 && (cur.current?.version ?? 1) < 3 && <p className="mt-2 text-xs text-amber-300">Restart the simulation to enable dust flow arrows.</p>}
           </Panel>
 
           <Panel>
@@ -392,6 +427,7 @@ export default function App() {
           <Panel>
             <Stat label="producer" value={meta?.producer ?? '—'} />
             <Stat label="frames in buffer" value={meta?.count ?? 0} />
+            <Stat label="buffer storage" value={meta?.buffer_field_dtype ? `${meta.buffer_field_dtype} · ${((meta.buffer_bytes ?? 0) / 1048576).toFixed(1)} MiB` : '—'} />
             <Stat label="buffer window" value={meta ? `${meta.orbit_first?.toFixed(2) ?? '—'} – ${meta.orbit_last?.toFixed(2) ?? '—'} orbits` : '—'} />
             <Stat label="buffer max" value={meta ? `${meta.max_orbits.toFixed(0)} orbits` : '—'} />
             <Stat label="sim rate" value={meta?.sim_stopped ? 'stopped' : `${h.orbitsPerSec.toFixed(2)} orbits/s`} />

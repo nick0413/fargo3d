@@ -7,6 +7,8 @@ N-body problem consists of the central star and N-1 planets.
 
 #include "fargo3d.h"
 
+int FormationGravityEnabled(void);
+
 static real k1[MAX1D], k2[MAX1D], k3[MAX1D], k4[MAX1D], k5[MAX1D], k6[MAX1D];
 static real Dist[MAX1D];
 static real q0[MAX1D], q1[MAX1D], PlanetMasses[MAX1D];
@@ -17,8 +19,8 @@ void DerivMotionRK5(real *q_init, real *masses, \
 
   real *x,*y,*z, *vx, *vy, *vz, dist;
   real *derivx, *derivy, *derivz, *derivvx, *derivvy, *derivvz;
-  real coef;
-  int i, j;
+  real coef, indirect_x = 0.0, indirect_y = 0.0, indirect_z = 0.0;
+  int i, j, use_tree = FormationGravityEnabled();
 
   x = q_init;
   y = q_init+n;
@@ -36,6 +38,12 @@ void DerivMotionRK5(real *q_init, real *masses, \
   for (i = 0; i < n; i++)
     Dist[i] = sqrt(x[i]*x[i]+y[i]*y[i]+z[i]*z[i]);
   
+#ifndef NODEFAULTSTAR
+  if (use_tree && INDIRECTTERM) for (j=0; j<n; j++) {
+    coef = G*masses[j]/Dist[j]/Dist[j]/Dist[j];
+    indirect_x += coef*x[j]; indirect_y += coef*y[j]; indirect_z += coef*z[j];
+  }
+#endif
   for (i = 0; i < n; i++) {
     derivx[i] = vx[i];
     derivy[i] = vy[i];
@@ -45,9 +53,10 @@ void DerivMotionRK5(real *q_init, real *masses, \
 #else
     coef = -G*MSTAR/Dist[i]/Dist[i]/Dist[i];
 #endif
-    derivvx[i] = coef*x[i];
-    derivvy[i] = coef*y[i];
-    derivvz[i] = coef*z[i];
+    derivvx[i] = coef*x[i] - indirect_x;
+    derivvy[i] = coef*y[i] - indirect_y;
+    derivvz[i] = coef*z[i] - indirect_z;
+    if (!use_tree && (INDIRECTTERM || feelothers[i] == YES))
     for (j = 0; j < n; j++) {
 #ifndef NODEFAULTSTAR
       if (INDIRECTTERM) {

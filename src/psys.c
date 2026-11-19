@@ -163,7 +163,10 @@ PlanetarySystem *InitPlanetarySystem (char *filename) {
     if(nb > 1) printf  ("%d planets found.\n", nb);
     else printf  ("%d planet found.\n", nb);
   }
-  sys = AllocPlanetSystem (nb);
+  /* Reserve one inactive slot for the opt-in formation prototype.  The
+     allocator's additional element remains available to GPU copies. */
+  sys = AllocPlanetSystem (nb + ((getenv("FARGO_FORMATION") != NULL &&
+                                  atoi(getenv("FARGO_FORMATION")) != 0) ? 10 : 0));
   input = fopen (filename, "r"); // Its existence has been checked already
   sys->nb = nb;
   while (fgets(s, 510, input) != NULL) {

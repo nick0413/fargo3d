@@ -1,8 +1,9 @@
 # FARGO3D install — building this fork and running the live viewer
 
-This fork adds three things to upstream FARGO3D (commit `f205466`): a live frame emitter, a planet
-accretion sink with a budget diagnostic, and a browser viewer for the emitter. All three are
-inactive until you switch them on, so a plain build behaves exactly like upstream.
+This fork adds a live frame emitter, a planet accretion sink with a budget diagnostic, a browser
+viewer, and an opt-in educational dust-to-planetesimal formation model to upstream FARGO3D
+(commit `f205466`). These additions are inactive until enabled. For the multifluid formation
+demo, build, controls and limitations, see [the formation guide](tools/live/FORMATION.md).
 
 Everything below runs from the repository root. Nothing outside the clone is required except a
 C/C++ toolchain, CUDA, and (for the viewer) Python 3, node and npm.

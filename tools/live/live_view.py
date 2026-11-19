@@ -12,6 +12,7 @@ Controls exposed on POST /control:
 """
 import array
 import json
+import math
 import os
 import re
 import signal
@@ -21,6 +22,10 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))          # tools/live -> repository root
@@ -47,9 +52,70 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript",
         ".ico": "image/x-icon", ".json": "application/json", ".map": "application/json"}
 
 FRAMES = []              # list of dicts: index, orbit, t, blob
+FORMATION = os.environ.get("FARGO_FORMATION") == "1"
+FORMATION_BUFFER_BYTES = 3 * 1024 * 1024 * 1024
 LOCK = threading.Lock()
 META = {"sim_stopped": False, "buffer_full": False, "error": None,
         "connected": False, "received": 0, "rate": 0.0, "recomputing": False}
+
+
+def encode_fields_f16(blob):
+    """Store v2 fields as independently scaled IEEE binary16; preserve header/planets."""
+    nx, ny, nfields = struct.unpack_from("<II4xI", blob, 16)
+    nplanets, payload_bytes = struct.unpack_from("<II", blob, 64)
+    cells = nx * ny
+    offset = 80 + 56 * nplanets
+    if not cells or not nfields or payload_bytes != cells * nfields * 4 or len(blob) != offset + payload_bytes:
+        raise ValueError("invalid frame for float16 storage")
+    scales = []
+    parts = [blob[:offset]]
+    if np is not None:
+        fields = np.frombuffer(blob, dtype='<f4', count=cells * nfields, offset=offset).reshape(nfields, cells)
+        if not np.isfinite(fields).all():
+            raise ValueError("non-finite field cannot be stored as float16")
+        for values in fields:
+            scale = float(np.max(np.abs(values))) or 1.0
+            parts.append((values / scale).astype('<f2').tobytes())
+            scales.append(scale)
+        return b''.join(parts), tuple(scales)
+    fmt32, fmt16 = '<%df' % cells, '<%de' % cells
+    for field in range(nfields):
+        values = struct.unpack_from(fmt32, blob, offset + field * cells * 4)
+        if not all(map(math.isfinite, values)):
+            raise ValueError("non-finite field cannot be stored as float16")
+        scale = max(map(abs, values)) or 1.0
+        parts.append(struct.pack(fmt16, *(value / scale for value in values)))
+        scales.append(scale)
+    return b''.join(parts), tuple(scales)
+
+
+def decode_fields_f16(blob, scales):
+    """Reconstruct the original v2 float32 wire layout for existing clients."""
+    nx, ny, nfields = struct.unpack_from("<II4xI", blob, 16)
+    nplanets, payload_bytes = struct.unpack_from("<II", blob, 64)
+    cells = nx * ny
+    offset = 80 + 56 * nplanets
+    if len(scales) != nfields or payload_bytes != cells * nfields * 4 or len(blob) != offset + cells * nfields * 2:
+        raise ValueError("invalid stored float16 frame")
+    fmt32, fmt16 = '<%df' % cells, '<%de' % cells
+    parts = [blob[:offset]]
+    if np is not None:
+        fields = np.frombuffer(blob, dtype='<f2', count=cells * nfields, offset=offset).reshape(nfields, cells)
+        for field, scale in zip(fields, scales):
+            parts.append((field.astype('<f4') * scale).astype('<f4', copy=False).tobytes())
+        return b''.join(parts)
+    for field, scale in enumerate(scales):
+        values = struct.unpack_from(fmt16, blob, offset + field * cells * 2)
+        parts.append(struct.pack(fmt32, *(value * scale for value in values)))
+    return b''.join(parts)
+
+
+def capture_frame(frame):
+    """Keep history until the byte budget is reached. Caller holds LOCK."""
+    if FORMATION and sum(len(item["blob"]) for item in FRAMES) + len(frame["blob"]) > FORMATION_BUFFER_BYTES:
+        return False
+    FRAMES.append(frame)
+    return True
 
 
 def resolve_paths():
@@ -100,21 +166,31 @@ def reader():
         s = None
         try:
             s = socket.create_connection(CONTROL_ADDR, timeout=5.0)
-            s.settimeout(10.0)
+            # Paused simulations can legitimately send nothing for minutes.
+            s.settimeout(None)
             META["connected"] = True
             print("[relay] connected to %s:%d" % CONTROL_ADDR, flush=True)
             while True:
                 hdr = recvn(s, 80)
                 if hdr[0:4] != b"FG3D":
                     raise ValueError("bad magic")
+                version = struct.unpack_from("<H", hdr, 4)[0]
+                if version not in (1, 2, 3) or (version in (2, 3) and not FORMATION):
+                    raise ValueError("unsupported frame version %s" % version)
                 fid, dropped, nx, ny, nz, nfields = struct.unpack("<IIIIII", hdr[8:32])
                 t, theta, omega, dt = struct.unpack("<dddd", hdr[32:64])
                 npl, plen = struct.unpack("<II", hdr[64:72])
+                if plen != nfields * nx * ny * 4 or npl > 1000 or plen > 100_000_000:
+                    raise ValueError("invalid frame dimensions or payload length")
                 body = recvn(s, npl * 56 + plen)
                 blob = hdr + body
-                orbit = (t * omega) / (2 * 3.141592653589793) if omega else 0.0
+                scales = None
+                if FORMATION and version in (2, 3):
+                    blob, scales = encode_fields_f16(blob)
+                orbit = (t / (2 * 3.141592653589793) if FORMATION else
+                         (t * omega) / (2 * 3.141592653589793) if omega else 0.0)
                 with LOCK:
-                    FRAMES.append({"index": fid, "orbit": orbit, "t": t, "blob": blob})
+                    stored = capture_frame({"index": fid, "orbit": orbit, "t": t, "blob": blob, "scales": scales})
                     META["received"] += 1
                     META["recomputing"] = False
                     now = time.time()
@@ -123,11 +199,12 @@ def reader():
                         t_win.pop(0)
                     if len(t_win) > 1:
                         META["rate"] = (len(t_win) - 1) / max(1e-6, now - t_win[0])
-                    full = orbit >= MAX_ORBITS and not META.get("buffer_full")
+                    full = (not stored or orbit >= MAX_ORBITS) and not META.get("buffer_full")
                     if full:
                         META["buffer_full"] = True
                 if full:
-                    stop_sim("buffer reached %.1f orbits (max %.1f)" % (orbit, MAX_ORBITS))
+                    stop_sim("buffer byte limit reached" if not stored else
+                             "buffer reached %.1f orbits (max %.1f)" % (orbit, MAX_ORBITS))
         except Exception as e:
             if META.get("connected"):
                 META["connected"] = False
@@ -258,7 +335,10 @@ class Handler(BaseHTTPRequestHandler):
             if want is not None:
                 cand = [f for f in frames if f["index"] <= want]
                 pick = cand[-1] if cand else frames[0]
-            self._send(200, pick["blob"], "application/octet-stream")
+            blob = pick["blob"]
+            if pick.get("scales") is not None:
+                blob = decode_fields_f16(blob, pick["scales"])
+            self._send(200, blob, "application/octet-stream")
             return
         with LOCK:
             if FRAMES:
@@ -269,6 +349,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 m2 = {"index_first": None, "index_last": None, "orbit_first": None,
                       "orbit_last": None, "t_last": None, "count": 0}
+            m2["buffer_bytes"] = sum(len(frame["blob"]) for frame in FRAMES)
+            m2["buffer_field_dtype"] = "scaled-float16" if FORMATION else "float32"
         m2.update(META)
         m2.update({"max_orbits": MAX_ORBITS, "sim_pid": SIM_PID, "sim_alive": sim_alive(),
                    "producer": "src/control.c (in-process, 2 frames per coarse step)",
@@ -288,6 +370,9 @@ class Handler(BaseHTTPRequestHandler):
         action = req.get("action")
 
         if action == "seek":
+            if FORMATION:
+                self._send(200, json.dumps({"ok": False, "reason": "restart is not supported for formation runs"}).encode(), "application/json")
+                return
             orb = req.get("orbit")
             if orb is None:
                 self._send(200, json.dumps({"ok": False, "reason": "missing 'orbit'"}).encode(),
@@ -334,6 +419,9 @@ class Handler(BaseHTTPRequestHandler):
                        "application/json")
             return
         if action in ("sim_stop", "sim_run"):
+            if action == "sim_run" and META.get("buffer_full"):
+                self._send(200, json.dumps({"ok": False, "reason": "clear or truncate the full buffer before resuming"}).encode(), "application/json")
+                return
             os.kill(SIM_PID, signal.SIGSTOP if action == "sim_stop" else signal.SIGCONT)
             META["sim_stopped"] = (action == "sim_stop")
             log_control(action)
