@@ -53,14 +53,21 @@ included. The gathered mass is
 dm = SWEEP * Sigma_local * r * dt        r = RADIUS * (m / MREF)^(1/3)
 ```
 
-where `Sigma_local` is the mean surface density inside the capture disc and the
-radius is clamped between one radial cell and `FARGO_FORMATION_RMAX`. The
-gathered mass is linear in the capture radius while the radius grows as the
-cube root of mass, so each extra unit of mass buys less capture than the last:
-a small body grows quickly and a planet-sized body barely moves. Since the body
-removes the dust it captures, one that clears its neighbourhood then starves
-until drift refills it. The event ledger is `output/formation.dat` in the run
-directory; it now carries a row per body per step, planet 0 included.
+where `Sigma_local` is the mean surface density inside the capture disc, whose
+radius is bounded above by `FARGO_FORMATION_RMAX`. The gathered mass is linear
+in the capture radius while the radius grows as the cube root of mass, so each
+extra unit of mass buys less capture than the last: a small body grows quickly
+and a planet-sized body barely moves. Since the body removes the dust it
+captures, one that clears its neighbourhood then starves until drift refills it.
+
+The capture disc is measured cell by cell as the area of each grid cell that
+lies inside it, not by counting whole cells. A cell is treated locally as a
+rectangle `r*dphi` wide and `dr` deep and its exact rectangle-disc overlap is
+computed, so a radius smaller than one cell still captures the fraction of dust
+it should. Counting whole cells made the gathered mass constant below one cell,
+which switched the mass dependence off for every body under 4.3 Earth masses.
+The event ledger is `output/formation.dat` in the run directory; it carries a
+row per body per step, planet 0 included.
 
 Defaults can be changed before launch: `FARGO_FORMATION_THRESHOLD` (1.25),
 `FARGO_FORMATION_RADIUS` (0.07), `FARGO_FORMATION_SEED` (0, meaning the birth
@@ -70,6 +77,30 @@ takes `FARGO_FORMATION_RATE`-driven share instead), `FARGO_FORMATION_SWEEP`
 sink, not self-gravity or a resolved particle-collapse model. The sink
 approximates velocity on a staggered grid and relocates mass to a point, so it
 is not an exact angular-momentum-conserving model.
+
+## Encounter boost
+
+A deliberately non-physical switch drives planetesimals into encounters.
+`FARGO_GRAVITY_BOOST` (default 1, off) multiplies the attraction between two
+bodies when they are closer than `FARGO_GRAVITY_BOOST_RANGE` (0.05) and both are
+lighter than `FARGO_GRAVITY_BOOST_MAXMASS` (1e-4, about 33 Earth masses):
+
+```
+multiplier = 1 + (BOOST - 1) * (1 - r / RANGE)^2      for r < RANGE
+```
+
+It tapers to exactly 1 at the range, so the force is continuous, and the
+multiplier depends only on the pair separation and the two masses, so the pair
+force stays equal and opposite: momentum is conserved to round-off and energy
+is conserved as well, because the modified force is still a central force and
+therefore still the gradient of a potential. A cell whose centre lies inside the
+boost zone is never approximated by the tree; it is opened down to individual
+bodies, since the multiplier applies per pair. Bodies above the mass limit, and
+the configured planet, are not boosted.
+
+The boost changes where the bodies go, not what happens when they arrive.
+Nothing merges: two planetesimals that meet pass through each other, so the
+boost raises the encounter rate without producing a larger body.
 
 Formation mode also enables softened Barnes–Hut gravity between all planet
 bodies, including the initial planet. It replaces their usual direct

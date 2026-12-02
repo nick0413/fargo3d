@@ -52,25 +52,46 @@ static void aggregate(Tree *t, int id) {
   }
   if(p->mass>0) { p->mx/=p->mass; p->my/=p->mass; }
 }
-static void force(const Tree *t,int id,int target,double g,double theta,double eps2,double *ax,double *ay) {
+static void force(const Tree *t,int id,int target,double g,double theta,double eps2,
+                   double boost,double boost_range,double boost_maxmass,
+                   double *ax,double *ay) {
   const Node *p=&t->node[id]; double dx,dy,r2,coef; int j;
   if (!(p->mass>0)) return;
   if (p->child[0]<0) {
     for (j=p->head;j>=0;j=t->next[j]) if(j!=target) {
       dx=t->x[j]-t->x[target]; dy=t->y[j]-t->y[target]; r2=dx*dx+dy*dy+eps2;
-      if (r2>0) { coef=g*t->m[j]/(r2*sqrt(r2)); *ax+=coef*dx; *ay+=coef*dy; }
+      if (r2>0) {
+        double mul = 1.0;
+        /* Encounter booster: only between two light bodies, only inside the
+           range, tapering smoothly to 1 at the range so the force stays
+           continuous. Same multiplier in both directions. */
+        if (boost > 1.0 && t->m[j] <= boost_maxmass && t->m[target] <= boost_maxmass) {
+          double rtrue = sqrt(dx*dx+dy*dy);
+          if (rtrue < boost_range) {
+            double w = 1.0 - rtrue/boost_range;
+            mul = 1.0 + (boost - 1.0)*w*w;
+          }
+        }
+        coef=mul*g*t->m[j]/(r2*sqrt(r2)); *ax+=coef*dx; *ay+=coef*dy;
+      }
     }
     return;
   }
   dx=p->mx-t->x[target]; dy=p->my-t->y[target]; r2=dx*dx+dy*dy;
   /* Never approximate a cell that contains the target, including its boundaries. */
+  /* A cell inside the boost zone is never approximated: the boost applies to
+     individual pairs, so the tree must reach the leaves there. */
   if ((fabs(t->x[target]-p->x)>p->half || fabs(t->y[target]-p->y)>p->half) &&
-      4*p->half*p->half < theta*theta*r2) {
+      4*p->half*p->half < theta*theta*r2 &&
+      !(boost > 1.0 && r2 < (boost_range+1.5*p->half)*(boost_range+1.5*p->half))) {
     r2+=eps2; coef=g*p->mass/(r2*sqrt(r2)); *ax+=coef*dx; *ay+=coef*dy;
-  } else for(j=0;j<4;j++) force(t,p->child[j],target,g,theta,eps2,ax,ay);
+  } else for(j=0;j<4;j++)
+    force(t,p->child[j],target,g,theta,eps2,boost,boost_range,boost_maxmass,ax,ay);
 }
 int planet_tree_accel(int n,const double *x,const double *y,const double *mass,
-                      double g,double theta,double softening,double *ax,double *ay) {
+                      double g,double theta,double softening,
+                      double boost,double boost_range,double boost_maxmass,
+                      double *ax,double *ay) {
   Tree t={0}; double minx,maxx,miny,maxy,half; int i,ok=0;
   if(n<0 || theta<0 || softening<0) return 0;
   if(n==0) return 1;
@@ -85,7 +106,8 @@ int planet_tree_accel(int n,const double *x,const double *y,const double *mass,
   if(node_new(&t,0.5*(minx+maxx),0.5*(miny+maxy),half)<0) goto done;
   for(i=0;i<n;i++) if(!insert(&t,0,i,0)) goto done;
   aggregate(&t,0);
-  for(i=0;i<n;i++) force(&t,0,i,g,theta,softening*softening,&ax[i],&ay[i]);
+  for(i=0;i<n;i++)
+    force(&t,0,i,g,theta,softening*softening,boost,boost_range,boost_maxmass,&ax[i],&ay[i]);
   ok=1;
 done: free(t.next); free(t.node); return ok;
 }

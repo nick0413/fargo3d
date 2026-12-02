@@ -12,7 +12,11 @@
 static int enabled, persistent, embryo_count;
 static real threshold = 1.25, radius = 0.07, rate = 0.5, seed_mass = 0.0;
 /* gather law: dm = sweep * Sigma * r_cap * dt, linear in the capture radius */
-static real sweep = 0.02, m_reference = 1.0e-3, r_min_cell = 0.0, r_max_cap = 0.0;
+static real sweep = 0.02, m_reference = 1.0e-3, r_max_cap = 0.0;
+static real cell_dr = 0.0, cell_dphi = 0.0;
+/* non-physical encounter booster: gravity between two light bodies inside
+   boost_range is multiplied by up to boost */
+static real boost = 1.0, boost_range = 0.05, boost_maxmass = 1.0e-4;
 static FILE *events;
 static double gravity_theta = 0.5, gravity_softening = 0.03;
 static double gravity_ax[MAX1D/6], gravity_ay[MAX1D/6];
@@ -26,7 +30,8 @@ static void FormationGravityRefresh(void) {
   int i, n = Sys->nb;
   if (n == 1) { gravity_ax[0] = gravity_ay[0] = 0.0; gravity_cached=1; return; }
   for (i=0; i<n; i++) { x[i]=Sys->x[i]; y[i]=Sys->y[i]; mass[i]=Sys->mass[i]; }
-  if (!planet_tree_accel(n,x,y,mass,G,gravity_theta,gravity_softening,gravity_ax,gravity_ay)) {
+  if (!planet_tree_accel(n,x,y,mass,G,gravity_theta,gravity_softening,
+                         boost,boost_range,boost_maxmass,gravity_ax,gravity_ay)) {
     mastererr("FORMATION planet gravity tree failed\n"); prs_exit(1);
   }
   gravity_cached=1;
@@ -77,6 +82,9 @@ void FormationInit(void) {
   if ((e = getenv("FARGO_FORMATION_SWEEP"))) sweep = atof(e);
   if ((e = getenv("FARGO_FORMATION_MREF"))) m_reference = atof(e);
   if ((e = getenv("FARGO_FORMATION_RMAX"))) r_max_cap = atof(e);
+  if ((e = getenv("FARGO_GRAVITY_BOOST"))) boost = atof(e);
+  if ((e = getenv("FARGO_GRAVITY_BOOST_RANGE"))) boost_range = atof(e);
+  if ((e = getenv("FARGO_GRAVITY_BOOST_MAXMASS"))) boost_maxmass = atof(e);
   if ((e = getenv("FARGO_FORMATION_GRAVITY"))) gravity_enabled = atoi(e) != 0;
   if ((e = getenv("FARGO_GRAVITY_THETA"))) gravity_theta = atof(e);
   if ((e = getenv("FARGO_GRAVITY_SOFTENING"))) gravity_softening = atof(e);
@@ -84,11 +92,13 @@ void FormationInit(void) {
       !isfinite(gravity_softening) || gravity_softening <= 0) {
     mastererr("FORMATION gravity requires 0 <= theta <= 1 and positive softening\n"); prs_exit(1);
   }
-  r_min_cell = ymed(NGHY+1) - ymed(NGHY);
+  cell_dr = ymed(NGHY+1) - ymed(NGHY);
+  cell_dphi = xmed(NGHX+1) - xmed(NGHX);
   if (!(r_max_cap > 0.0)) r_max_cap = 2.0*radius;
   if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0 && seed_mass >= 0.0 &&
-        sweep > 0.0 && m_reference > 0.0 && r_max_cap > r_min_cell)) {
-    mastererr("FORMATION invalid threshold, radius, rate or seed\n");
+        sweep > 0.0 && m_reference > 0.0 && r_max_cap > cell_dr &&
+        boost >= 1.0 && boost_range > 0.0 && boost_maxmass > 0.0)) {
+    mastererr("FORMATION invalid threshold, radius, rate, seed, sweep or boost\n");
     prs_exit(1);
   }
   if (snprintf(path, sizeof(path), "%sformation.dat", OUTPUTDIR) >= (int)sizeof(path) ||
@@ -98,27 +108,112 @@ void FormationInit(void) {
   }
   fprintf(events, "# time event planet dm mass x y dpx dpy dust_before dust_after px_before py_before px_after py_after\n");
   if (gravity_enabled) masterprint("FORMATION mutual Barnes-Hut gravity: theta %.3g, softening %.3g, once per coarse step\n", gravity_theta, gravity_softening);
+  if (boost > 1.0) masterprint("FORMATION encounter boost: x%.4g for pairs closer than %.4g with both masses <= %.3g\n",
+                               (double)boost, (double)boost_range, (double)boost_maxmass);
   enabled = 1;
   masterprint("FORMATION enabled: illustrative dust1 threshold %.3g, radius %.3g, rate %.3g, seed %.3g\n",
               (double)threshold, (double)radius, (double)rate, (double)seed_mass);
   masterprint("FORMATION gather: every body, dm = %.4g * Sigma * r * dt, "
-              "r = %.4g*(m/%.3g)^(1/3) clamped to [%.5g, %.4g]\n",
+              "r = %.4g*(m/%.3g)^(1/3) up to %.4g (cell %.5g)\n",
               (double)sweep, (double)radius, (double)m_reference,
-              (double)r_min_cell, (double)r_max_cap);
+              (double)r_max_cap, (double)cell_dr);
   masterprint("FORMATION capacity: %d embryos plus %d configured bodies\n",
               FORMATION_MAX_EMBRYOS, Sys->nb);
 }
 
+/* ---- cell / disc overlap --------------------------------------------------
+   A grid cell is a sector of the cylindrical grid. Locally it is a rectangle,
+   r*dphi wide azimuthally and dr deep radially, so the part of it lying inside
+   the capture disc is a rectangle-disc intersection. Counting whole cells
+   instead made the gathered mass flat below one cell; this keeps it
+   proportional to r^2, and therefore the gathered mass proportional to r, all
+   the way down to a radius far smaller than a cell. */
+
+static double QuadArea(double qx, double qy, double qr) {
+  double chord;
+  if (qx <= 0.0 || qy <= 0.0) return 0.0;
+  if (qx*qx + qy*qy <= qr*qr) return qx*qy;
+  if (qx >= qr && qy >= qr) return 0.25*3.14159265358979323846*qr*qr;
+  if (qx >= qr) return 0.5*(qy*sqrt(qr*qr - qy*qy) + qr*qr*asin(qy/qr));
+  if (qy >= qr) return 0.5*(qx*sqrt(qr*qr - qx*qx) + qr*qr*asin(qx/qr));
+  chord = sqrt(qr*qr - qy*qy);
+  return 0.5*qy*chord + 0.5*qx*sqrt(qr*qr - qx*qx)
+       + 0.5*qr*qr*asin(qx/qr) - 0.5*qr*qr*acos(qy/qr);
+}
+static double QuadSigned(double qx, double qy, double qr) {
+  double qs = (qx < 0.0 ? -1.0 : 1.0) * (qy < 0.0 ? -1.0 : 1.0);
+  return qs * QuadArea(fabs(qx), fabs(qy), qr);
+}
+/* area of the rectangle [dx-a, dx+a] x [dy-b, dy+b] inside the disc of radius rd */
+static double DiscRectArea(double dx, double dy, double ha, double hb, double rd) {
+  return QuadSigned(dx + ha, dy + hb, rd) - QuadSigned(dx - ha, dy + hb, rd)
+       - QuadSigned(dx + ha, dy - hb, rd) + QuadSigned(dx - ha, dy - hb, rd);
+}
+/* fraction of one cell inside the disc. ru is the cell centre's offset from the
+   body along the local radial axis, rv along the local azimuthal axis; ha is the
+   azimuthal half-width, hb the radial half-width. */
+static real CellShare(real ru, real rv, real ha, real hb, real rd) {
+  double area, full = 4.0*(double)ha*(double)hb;
+  double hd = sqrt((double)(ha*ha + hb*hb)), d = sqrt((double)(ru*ru + rv*rv));
+  if (!(rd > 0.0) || !(ha > 0.0) || !(hb > 0.0)) return 0.0;
+  if (d > rd + hd) return 0.0;
+  if (d + hd <= rd) return 1.0;
+  area = DiscRectArea((double)ru, (double)rv, (double)hb, (double)ha, (double)rd);
+  if (!(area > 0.0)) return 0.0;
+  if (area > full) area = full;
+  return (real)(area/full);
+}
+
 /* Capture radius from the body's own mass: r = radius * (m/m_reference)^(1/3).
    radius is the old fixed value, now assigned to a body of m_reference (a
-   Jupiter mass). Floored at one radial cell, because a disc smaller than a cell
-   contains no cell to sample, and capped so a giant cannot widen its reach
-   without limit. */
+   Jupiter mass). No lower floor: the overlap weighting makes a sub-cell disc
+   meaningful, so a Vesta keeps a Vesta-sized reach. Capped above. */
 static real CaptureRadius(real m) {
-  real r = radius * (real)pow((double)(m / m_reference), 1.0 / 3.0);
-  if (!(r > r_min_cell)) r = r_min_cell;
+  real r;
+  if (!(m > 0.0)) return 0.0;
+  r = radius * (real)pow((double)(m / m_reference), 1.0 / 3.0);
   if (r > r_max_cap) r = r_max_cap;
   return r;
+}
+
+/* Offset of cell (i,j) from (xp,yp) in the cell's own radial/azimuthal frame,
+   plus that cell's half-widths. */
+static void CellFrame(int i, int j, real xp, real yp, real *u, real *v,
+                      real *a, real *b) {
+  real r = ymed(j), phi = xmed(i), cc = cos(phi), ss = sin(phi);
+  real ox = r*cc - xp, oy = r*ss - yp;
+  *u =  ox*cc + oy*ss;
+  *v = -ox*ss + oy*cc;
+  *a = 0.5*r*cell_dphi;
+  *b = 0.5*cell_dr;
+}
+
+/* Mass of fluid 1 inside the disc of radius R around (xp,yp), using the cell
+   overlap fractions. */
+static real DiscMass(real *rho, int k, real xp, real yp, real R) {
+  int i, j, rb_r, rb_i, dj, di, jlo, jhi, q;
+  real total = 0.0, rbody = (real)hypot((double)xp, (double)yp), phib;
+  jlo = NGHY + (int)floor((double)((rbody - R - cell_dr - ymed(NGHY))/cell_dr));
+  jhi = NGHY + (int)ceil ((double)((rbody + R + cell_dr - ymed(NGHY))/cell_dr));
+  if (jlo < NGHY) jlo = NGHY;
+  if (jhi > Ny + NGHY - 1) jhi = Ny + NGHY - 1;
+  phib = (real)atan2((double)yp, (double)xp);
+  rb_i = (int)floor((double)((phib - xmed(NGHX))/cell_dphi) + 0.5);
+  for (j = jlo; j <= jhi; j++) {
+    real u, v, a, b, r = ymed(j);
+    dj = (int)((R + 0.5*r*cell_dphi)/(r*cell_dphi)) + 2;
+    if (dj > Nx/2) dj = Nx/2;
+    for (q = -dj; q <= dj; q++) {
+      rb_r = ((rb_i + q) % Nx + Nx) % Nx;
+      i = rb_r + NGHX;
+      CellFrame(i, j, xp, yp, &u, &v, &a, &b);
+      {
+        real share = CellShare(u, v, a, b, R);
+        if (share > 0.0) total += rho[i+j*Pitch_cpu+k*Stride_cpu]*share*Vol(i,j,k);
+      }
+    }
+  }
+  return total;
 }
 
 /* Gather dust for ONE body. Planet 0 is included: every body eats.
@@ -129,7 +224,7 @@ static real CaptureRadius(real m) {
    capture than the last, and m grows like t^1.5 rather than exponentially. */
 static void FormationGather(int body, real dt) {
   int i, j, k = NGHZ;
-  real *rho, *vphi, *vr, frac, xp, yp, rcap, mdisc = 0.0;
+  real *rho, *vphi, *vr, frac, xp, yp, rcap, mdisc;
   real dm = 0.0, dpx = 0.0, dpy = 0.0, before = 0.0, after = 0.0;
   real mass = Sys->mass[body], old, total, oldpx, oldpy;
   Field *fd, *fx, *fy;
@@ -139,11 +234,8 @@ static void FormationGather(int body, real dt) {
   rho = fd->field_cpu; vphi = fx->field_cpu; vr = fy->field_cpu;
   xp = Sys->x[body]; yp = Sys->y[body];
   rcap = CaptureRadius(mass);
-  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
-    real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
-    if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > rcap*rcap) continue;
-    mdisc += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
-  }
+  if (!(rcap > 0.0)) return;
+  mdisc = DiscMass(rho, k, xp, yp, rcap);
   if (!(mdisc > 0.0)) return;
   frac = sweep*dt/(3.14159265358979323846*rcap);
   if (frac > 1.0) frac = 1.0;
@@ -154,16 +246,18 @@ static void FormationGather(int body, real dt) {
   for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
     int idx = i+j*Pitch_cpu+k*Stride_cpu;
     int ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
-    real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
-    real cm, az, radial;
-    if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > rcap*rcap) continue;
-    cm = frac * rho[idx] * Vol(i,j,k);
+    real u, v, a, b, r = ymed(j), phi = xmed(i), share, cm, az, radial;
+    CellFrame(i, j, xp, yp, &u, &v, &a, &b);
+    share = CellShare(u, v, a, b, rcap);
+    if (!(share > 0.0)) continue;
+    cm = frac*rho[idx]*share*Vol(i,j,k);
+    if (!(cm > 0.0)) continue;
     az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
     radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
     dm += cm;
     dpx += cm*(radial*cos(phi)-az*sin(phi));
     dpy += cm*(radial*sin(phi)+az*cos(phi));
-    rho[idx] *= 1.0-frac;
+    rho[idx] *= 1.0-frac*share;
   }
   for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
     after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
@@ -213,11 +307,7 @@ static void FormationBirth(real elapsed) {
   frac = 1.0-exp(-rate*elapsed);
   if (seed_mass > 0.0) {
     real fs;
-    for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
-      real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
-      if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > radius*radius) continue;
-      mdisc += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
-    }
+    mdisc = DiscMass(rho, k, xp, yp, radius);
     if (!(mdisc > 0.0)) return;
     fs = seed_mass/mdisc;
     if (fs > 1.0) fs = 1.0;
@@ -229,16 +319,18 @@ static void FormationBirth(real elapsed) {
   for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
     int idx = i+j*Pitch_cpu+k*Stride_cpu;
     int ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
-    real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
-    real cm, az, radial;
-    if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > radius*radius) continue;
-    cm = frac * rho[idx] * Vol(i,j,k);
+    real u, v, a, b, r = ymed(j), phi = xmed(i), share, cm, az, radial;
+    CellFrame(i, j, xp, yp, &u, &v, &a, &b);
+    share = CellShare(u, v, a, b, radius);
+    if (!(share > 0.0)) continue;
+    cm = frac*rho[idx]*share*Vol(i,j,k);
+    if (!(cm > 0.0)) continue;
     az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
     radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
     dm += cm;
     dpx += cm*(radial*cos(phi)-az*sin(phi));
     dpy += cm*(radial*sin(phi)+az*cos(phi));
-    rho[idx] *= 1.0-frac;
+    rho[idx] *= 1.0-frac*share;
   }
   for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
     after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
