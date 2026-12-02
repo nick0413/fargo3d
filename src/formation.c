@@ -14,6 +14,9 @@ static real threshold = 1.25, radius = 0.07, rate = 0.5, seed_mass = 0.0;
 /* gather law: dm = sweep * Sigma * r_cap * dt, linear in the capture radius */
 static real sweep = 0.02, m_reference = 1.0e-3, r_max_cap = 0.0;
 static real cell_dr = 0.0, cell_dphi = 0.0;
+/* cos/sin of every azimuth index, computed once: the gather loops touch
+   millions of cells per step and libm trig dominated the CPU time. */
+static real *cell_cs = NULL, *cell_sn = NULL;
 /* non-physical encounter booster: gravity between two light bodies inside
    boost_range is multiplied by up to boost */
 static real boost = 1.0, boost_range = 0.05, boost_maxmass = 1.0e-4;
@@ -22,6 +25,9 @@ static real boost = 1.0, boost_range = 0.05, boost_maxmass = 1.0e-4;
    collision is a geometric event, not a gravitationally bound one. */
 static int  merge_enabled = 1;
 static real merge_radius = 2.0e-3, merge_vmax = 0.0;
+/* gas drag on planetesimals: tau in code time, 0 = off */
+static real drag_time = 0.0, drag_maxmass = 1.0e-4;
+static real *gas_vx = NULL, *gas_vy = NULL;   /* fetched once per coarse step */
 static FILE *events;
 static double gravity_theta = 0.5, gravity_softening = 0.03;
 static double gravity_ax[MAX1D/6], gravity_ay[MAX1D/6];
@@ -93,6 +99,8 @@ void FormationInit(void) {
   if ((e = getenv("FARGO_FORMATION_MERGE"))) merge_enabled = atoi(e) != 0;
   if ((e = getenv("FARGO_FORMATION_MERGE_RADIUS"))) merge_radius = atof(e);
   if ((e = getenv("FARGO_FORMATION_MERGE_VMAX"))) merge_vmax = atof(e);
+  if ((e = getenv("FARGO_FORMATION_DRAG"))) drag_time = atof(e);
+  if ((e = getenv("FARGO_FORMATION_DRAG_MAXMASS"))) drag_maxmass = atof(e);
   if ((e = getenv("FARGO_FORMATION_GRAVITY"))) gravity_enabled = atoi(e) != 0;
   if ((e = getenv("FARGO_GRAVITY_THETA"))) gravity_theta = atof(e);
   if ((e = getenv("FARGO_GRAVITY_SOFTENING"))) gravity_softening = atof(e);
@@ -102,11 +110,18 @@ void FormationInit(void) {
   }
   cell_dr = ymed(NGHY+1) - ymed(NGHY);
   cell_dphi = xmed(NGHX+1) - xmed(NGHX);
+  {
+    int ia, na = Nx + 2*NGHX;
+    cell_cs = (real*)malloc(sizeof(real)*na);
+    cell_sn = (real*)malloc(sizeof(real)*na);
+    if (!cell_cs || !cell_sn) { mastererr("FORMATION cannot allocate trig table\n"); prs_exit(1); }
+    for (ia = 0; ia < na; ia++) { cell_cs[ia] = (real)cos((double)xmed(ia)); cell_sn[ia] = (real)sin((double)xmed(ia)); }
+  }
   if (!(r_max_cap > 0.0)) r_max_cap = 2.0*radius;
   if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0 && seed_mass >= 0.0 &&
         sweep > 0.0 && m_reference > 0.0 && r_max_cap > cell_dr &&
         boost >= 1.0 && boost_range > 0.0 && boost_maxmass > 0.0 &&
-        merge_radius > 0.0 && merge_vmax >= 0.0)) {
+        merge_radius > 0.0 && merge_vmax >= 0.0 && drag_time >= 0.0 && drag_maxmass > 0.0)) {
     mastererr("FORMATION invalid threshold, radius, rate, seed, sweep or boost\n");
     prs_exit(1);
   }
@@ -126,6 +141,8 @@ void FormationInit(void) {
               "r = %.4g*(m/%.3g)^(1/3) up to %.4g (cell %.5g)\n",
               (double)sweep, (double)radius, (double)m_reference,
               (double)r_max_cap, (double)cell_dr);
+  if (drag_time > 0.0) masterprint("FORMATION drag: tau %.4g * (m/%.3g)^(1/3) for bodies <= %.3g\n",
+                                   (double)drag_time, (double)m_reference, (double)drag_maxmass);
   if (merge_enabled) masterprint("FORMATION merge: bodies closer than %.4g become one, %s\n",
                                   (double)merge_radius,
                                   merge_vmax > 0.0 ? "speed guard on" : "no speed limit");
@@ -200,29 +217,48 @@ static void CellFrame(int i, int j, real xp, real yp, real *u, real *v,
   *b = 0.5*cell_dr;
 }
 
-/* Mass of fluid 1 inside the disc of radius R around (xp,yp), using the cell
-   overlap fractions. */
+/* ---- capture window ------------------------------------------------------
+   Only cells whose centre is within one cell diagonal of the capture disc can
+   contribute, so every pass walks a box around the body instead of the whole
+   grid. With 121 bodies that is three hundred thousand cell visits per coarse
+   step instead of eighteen million, which is why the CPU used to sit at 100%
+   on one core while the GPU waited. */
+
+static int WindowRadialFirst(real rbody, real R) {
+  int j = NGHY + (int)floor((double)((rbody - R - cell_dr - ymed(NGHY))/cell_dr));
+  return j < NGHY ? NGHY : j;
+}
+static int WindowRadialLast(real rbody, real R) {
+  int j = NGHY + (int)ceil((double)((rbody + R + cell_dr - ymed(NGHY))/cell_dr));
+  return j > Ny + NGHY - 1 ? Ny + NGHY - 1 : j;
+}
+static int WindowAzimuthBase(real xp, real yp) {
+  real phib = (real)atan2((double)yp, (double)xp);
+  return (int)floor((double)((phib - xmed(NGHX))/cell_dphi) + 0.5);
+}
+static int WindowAzimuthHalf(int j, real R) {
+  real width = ymed(j)*cell_dphi;
+  int dj = (int)((R + 0.5*width)/width) + 2;
+  return dj > Nx/2 ? Nx/2 : dj;
+}
+
+/* Mass of fluid 1 inside the disc of radius R around (xp,yp). */
 static real DiscMass(real *rho, int k, real xp, real yp, real R) {
-  int i, j, rb_r, rb_i, dj, di, jlo, jhi, q;
-  real total = 0.0, rbody = (real)hypot((double)xp, (double)yp), phib;
-  jlo = NGHY + (int)floor((double)((rbody - R - cell_dr - ymed(NGHY))/cell_dr));
-  jhi = NGHY + (int)ceil ((double)((rbody + R + cell_dr - ymed(NGHY))/cell_dr));
-  if (jlo < NGHY) jlo = NGHY;
-  if (jhi > Ny + NGHY - 1) jhi = Ny + NGHY - 1;
-  phib = (real)atan2((double)yp, (double)xp);
-  rb_i = (int)floor((double)((phib - xmed(NGHX))/cell_dphi) + 0.5);
-  for (j = jlo; j <= jhi; j++) {
-    real u, v, a, b, r = ymed(j);
-    dj = (int)((R + 0.5*r*cell_dphi)/(r*cell_dphi)) + 2;
-    if (dj > Nx/2) dj = Nx/2;
+  int j, q, j1, j2, ibase;
+  real total = 0.0, rbody = (real)hypot((double)xp, (double)yp);
+  if (!(R > 0.0)) return 0.0;
+  j1 = WindowRadialFirst(rbody, R); j2 = WindowRadialLast(rbody, R);
+  ibase = WindowAzimuthBase(xp, yp);
+  for (j = j1; j <= j2; j++) {
+    int dj = WindowAzimuthHalf(j, R);
+    real r = ymed(j), ha = 0.5*r*cell_dphi, hb = 0.5*cell_dr;
     for (q = -dj; q <= dj; q++) {
-      rb_r = ((rb_i + q) % Nx + Nx) % Nx;
-      i = rb_r + NGHX;
-      CellFrame(i, j, xp, yp, &u, &v, &a, &b);
-      {
-        real share = CellShare(u, v, a, b, R);
-        if (share > 0.0) total += rho[i+j*Pitch_cpu+k*Stride_cpu]*share*Vol(i,j,k);
-      }
+      int i = NGHX + (((ibase + q) % Nx) + Nx) % Nx;
+      real c = cell_cs[i], sn = cell_sn[i];
+      real ox = r*c - xp, oy = r*sn - yp;
+      real ru = ox*c + oy*sn, rv = -ox*sn + oy*c;
+      real share = CellShare(ru, rv, ha, hb, R);
+      if (share > 0.0) total += rho[i+j*Pitch_cpu+k*Stride_cpu]*share*Vol(i,j,k);
     }
   }
   return total;
@@ -235,44 +271,80 @@ static real DiscMass(real *rho, int k, real xp, real yp, real R) {
    r ~ m^(1/3) this gives dm/dt ~ m^(1/3): each unit of added mass buys less
    capture than the last, and m grows like t^1.5 rather than exponentially. */
 static void FormationGather(int body, real dt) {
-  int i, j, k = NGHZ;
-  real *rho, *vphi, *vr, frac, xp, yp, rcap, mdisc;
+  int i, j, q, k = NGHZ, j1, j2, ibase;
+  real *rho, *vphi, *vr, frac, xp, yp, rcap, mdisc = 0.0;
   real dm = 0.0, dpx = 0.0, dpy = 0.0, before = 0.0, after = 0.0;
-  real mass = Sys->mass[body], old, total, oldpx, oldpy;
+  real mass = Sys->mass[body], old, total, oldpx, oldpy, rbody;
   Field *fd, *fx, *fy;
   if (!enabled || !(mass > 0.0)) return;
+  /* The fields were fetched once for the whole step by FormationCoarse.
+     Fetching them here cost a full device-to-host copy per body per step,
+     because Input_CPU re-copies while fresh_cpu is NO and only the density
+     was ever marked as written. */
   fd = Fluids[1]->Density; fx = Fluids[1]->Vx; fy = Fluids[1]->Vy;
-  INPUT(fd); INPUT(fx); INPUT(fy);
   rho = fd->field_cpu; vphi = fx->field_cpu; vr = fy->field_cpu;
   xp = Sys->x[body]; yp = Sys->y[body];
   rcap = CaptureRadius(mass);
   if (!(rcap > 0.0)) return;
-  mdisc = DiscMass(rho, k, xp, yp, rcap);
+  rbody = (real)hypot((double)xp, (double)yp);
+  j1 = WindowRadialFirst(rbody, rcap); j2 = WindowRadialLast(rbody, rcap);
+  ibase = WindowAzimuthBase(xp, yp);
+
+  /* pass 1: dust in the window, and the part of it inside the disc */
+  for (j = j1; j <= j2; j++) {
+    int dj = WindowAzimuthHalf(j, rcap);
+    real r = ymed(j), ha = 0.5*r*cell_dphi, hb = 0.5*cell_dr;
+    for (q = -dj; q <= dj; q++) {
+      real c, sn, ox, oy, ru, rv, share, cell;
+      i = NGHX + (((ibase + q) % Nx) + Nx) % Nx;
+      c = cell_cs[i]; sn = cell_sn[i];
+      ox = r*c - xp; oy = r*sn - yp;
+      ru = ox*c + oy*sn; rv = -ox*sn + oy*c;
+      share = CellShare(ru, rv, ha, hb, rcap);
+      cell = rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+      before += cell;
+      if (share > 0.0) mdisc += cell*share;
+    }
+  }
   if (!(mdisc > 0.0)) return;
   frac = sweep*dt/(3.14159265358979323846*rcap);
   if (frac > 1.0) frac = 1.0;
   if (!(frac > 0.0)) return;
-  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
-    before += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
-  OUTPUT(fd);
-  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
-    int idx = i+j*Pitch_cpu+k*Stride_cpu;
-    int ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
-    real u, v, a, b, r = ymed(j), phi = xmed(i), share, cm, az, radial;
-    CellFrame(i, j, xp, yp, &u, &v, &a, &b);
-    share = CellShare(u, v, a, b, rcap);
-    if (!(share > 0.0)) continue;
-    cm = frac*rho[idx]*share*Vol(i,j,k);
-    if (!(cm > 0.0)) continue;
-    az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
-    radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
-    dm += cm;
-    dpx += cm*(radial*cos(phi)-az*sin(phi));
-    dpy += cm*(radial*sin(phi)+az*cos(phi));
-    rho[idx] *= 1.0-frac*share;
+
+  /* pass 2: remove that fraction of each cell's share of the disc */
+  for (j = j1; j <= j2; j++) {
+    int dj = WindowAzimuthHalf(j, rcap);
+    real r = ymed(j), ha = 0.5*r*cell_dphi, hb = 0.5*cell_dr;
+    for (q = -dj; q <= dj; q++) {
+      int idx, ip;
+      real c, sn, ox, oy, ru, rv, share, cm, az, radial;
+      i = NGHX + (((ibase + q) % Nx) + Nx) % Nx;
+      idx = i+j*Pitch_cpu+k*Stride_cpu;
+      c = cell_cs[i]; sn = cell_sn[i];
+      ox = r*c - xp; oy = r*sn - yp;
+      ru = ox*c + oy*sn; rv = -ox*sn + oy*c;
+      share = CellShare(ru, rv, ha, hb, rcap);
+      if (!(share > 0.0)) continue;
+      cm = frac*rho[idx]*share*Vol(i,j,k);
+      if (!(cm > 0.0)) continue;
+      ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
+      az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
+      radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
+      dm += cm;
+      dpx += cm*(radial*c - az*sn);
+      dpy += cm*(radial*sn + az*c);
+      rho[idx] *= 1.0-frac*share;
+    }
   }
-  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
-    after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+
+  /* pass 3: what is left in the same window */
+  for (j = j1; j <= j2; j++) {
+    int dj = WindowAzimuthHalf(j, rcap);
+    for (q = -dj; q <= dj; q++) {
+      i = NGHX + (((ibase + q) % Nx) + Nx) % Nx;
+      after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+    }
+  }
   if (!(dm > 0.0)) return;
   old = Sys->mass[body]; total = old+dm;
   oldpx = old*Sys->vx[body]; oldpy = old*Sys->vy[body];
@@ -289,7 +361,7 @@ static void FormationGather(int body, real dt) {
 /* Birth: locate the strongest dust peak, wait for it to persist, then create a
    body with the explicit seed mass taken from the dust around it. */
 static void FormationBirth(real elapsed) {
-  int i, j, k = NGHZ, best_i = -1, best_j = -1;
+  int i, j, q, k = NGHZ, best_i = -1, best_j = -1;
   real best = threshold, xp, yp, dm = 0.0, dpx = 0.0, dpy = 0.0;
   real *rho, *vphi, *vr, frac, before = 0.0, after = 0.0, mdisc = 0.0;
   Field *d, *xv, *yv;
@@ -303,17 +375,18 @@ static void FormationBirth(real elapsed) {
     mean /= Nx;
     if (!(mean > 0.0)) continue;
     for (i = NGHX; i < Nx + NGHX; i++) {
-      real phi = xmed(i), r = ymed(j), x = r*cos(phi), y = r*sin(phi);
+      real c = cell_cs[i], sn = cell_sn[i], r = ymed(j), x, y;
       real ratio = rho[i+j*Pitch_cpu+k*Stride_cpu] / mean;
       int p, near = 0;
+      x = r*c; y = r*sn;
       for (p = 0; p < Sys->nb; p++)
         if (hypot(x-Sys->x[p], y-Sys->y[p]) < 2.0*radius) near = 1;
       if (!near && ratio > best) { best = ratio; best_i = i; best_j = j; }
     }
   }
   if (best_i < 0) { persistent = 0; return; }
-  xp = ymed(best_j)*cos(xmed(best_i));
-  yp = ymed(best_j)*sin(xmed(best_i));
+  xp = ymed(best_j)*cell_cs[best_i];
+  yp = ymed(best_j)*cell_sn[best_i];
   if (++persistent < 3) return;
 
   frac = 1.0-exp(-rate*elapsed);
@@ -325,27 +398,50 @@ static void FormationBirth(real elapsed) {
     if (fs > 1.0) fs = 1.0;
     frac = fs;
   }
-  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
-    before += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
-  OUTPUT(d);
-  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
-    int idx = i+j*Pitch_cpu+k*Stride_cpu;
-    int ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
-    real u, v, a, b, r = ymed(j), phi = xmed(i), share, cm, az, radial;
-    CellFrame(i, j, xp, yp, &u, &v, &a, &b);
-    share = CellShare(u, v, a, b, radius);
-    if (!(share > 0.0)) continue;
-    cm = frac*rho[idx]*share*Vol(i,j,k);
-    if (!(cm > 0.0)) continue;
-    az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
-    radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
-    dm += cm;
-    dpx += cm*(radial*cos(phi)-az*sin(phi));
-    dpy += cm*(radial*sin(phi)+az*cos(phi));
-    rho[idx] *= 1.0-frac*share;
+  {
+    int j1 = WindowRadialFirst((real)hypot((double)xp,(double)yp), radius);
+    int j2 = WindowRadialLast((real)hypot((double)xp,(double)yp), radius);
+    int ibase = WindowAzimuthBase(xp, yp);
+    for (j = j1; j <= j2; j++) {
+      int dj = WindowAzimuthHalf(j, radius);
+      for (q = -dj; q <= dj; q++) {
+        i = NGHX + (((ibase + q) % Nx) + Nx) % Nx;
+        before += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+      }
+    }
+    OUTPUT(d);
+    for (j = j1; j <= j2; j++) {
+      int dj = WindowAzimuthHalf(j, radius);
+      real r = ymed(j), ha = 0.5*r*cell_dphi, hb = 0.5*cell_dr;
+      for (q = -dj; q <= dj; q++) {
+        int idx, ip;
+        real c, sn, ox, oy, ru, rv, share, cm, az, radial;
+        i = NGHX + (((ibase + q) % Nx) + Nx) % Nx;
+        idx = i+j*Pitch_cpu+k*Stride_cpu;
+        c = cell_cs[i]; sn = cell_sn[i];
+        ox = r*c - xp; oy = r*sn - yp;
+        ru = ox*c + oy*sn; rv = -ox*sn + oy*c;
+        share = CellShare(ru, rv, ha, hb, radius);
+        if (!(share > 0.0)) continue;
+        cm = frac*rho[idx]*share*Vol(i,j,k);
+        if (!(cm > 0.0)) continue;
+        ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
+        az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
+        radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
+        dm += cm;
+        dpx += cm*(radial*c - az*sn);
+        dpy += cm*(radial*sn + az*c);
+        rho[idx] *= 1.0-frac*share;
+      }
+    }
+    for (j = j1; j <= j2; j++) {
+      int dj = WindowAzimuthHalf(j, radius);
+      for (q = -dj; q <= dj; q++) {
+        i = NGHX + (((ibase + q) % Nx) + Nx) % Nx;
+        after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+      }
+    }
   }
-  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
-    after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
   if (!(dm > 0.0)) return;
   {
     int embryo = Sys->nb++;
@@ -377,8 +473,7 @@ static void RemoveBody(int k) {
 
 /* Perfectly inelastic: keep the lower index, take the total mass, the
    centre-of-mass position and the momentum-weighted velocity. Mass and momentum
-   are conserved exactly; the impact energy is discarded, which is why the
-   population cools faster than a real collisional cascade would. */
+   are conserved exactly; the impact energy is discarded. */
 static void MergeBodies(int i, int j) {
   real mi = Sys->mass[i], mj = Sys->mass[j], m = mi + mj;
   real xi = Sys->x[i], yi = Sys->y[i], vxi = Sys->vx[i], vyi = Sys->vy[i];
@@ -411,9 +506,9 @@ static void FormationMerge(void) {
     changed = 0;
     for (i = 0; i < Sys->nb && !changed; i++)
       for (j = i + 1; j < Sys->nb && !changed; j++) {
-        real d = (real)hypot((double)(Sys->x[i]-Sys->x[j]), (double)(Sys->y[i]-Sys->y[j]));
+        real dd = (real)hypot((double)(Sys->x[i]-Sys->x[j]), (double)(Sys->y[i]-Sys->y[j]));
         real vrel;
-        if (!(d < merge_radius)) continue;
+        if (!(dd < merge_radius)) continue;
         if (merge_vmax > 0.0) {
           vrel = (real)hypot((double)(Sys->vx[i]-Sys->vx[j]), (double)(Sys->vy[i]-Sys->vy[j]));
           if (vrel > merge_vmax) continue;
@@ -424,13 +519,52 @@ static void FormationMerge(void) {
   } while (changed);
 }
 
+/* Gas drag on the planetesimals: each body's velocity relaxes toward the local
+   gas velocity on a timescale tau = drag_time * (m/m_reference)^(1/3), so a
+   Vesta is locked to the gas and a Mars-sized body barely feels it. Only
+   bodies lighter than drag_maxmass are dragged, so the configured planet is
+   untouched. This is a modelled drag, not the dust-fluid drag in collisions.c. */
+static void FormationDrag(int body, real dt) {
+  real m = Sys->mass[body], xp, yp, rbody, phib, tau, f, r, az, radial, c, sn, gx, gy;
+  int i, j, k = NGHZ;
+  if (!enabled || !(drag_time > 0.0) || !(m > 0.0) || m > drag_maxmass) return;
+  if (!gas_vx || !gas_vy) return;
+  xp = Sys->x[body]; yp = Sys->y[body];
+  rbody = (real)hypot((double)xp, (double)yp);
+  if (rbody < (real)ymed(NGHY) || rbody > (real)ymed(Ny+NGHY-1)) return;
+  j = (int)floor((double)((rbody - ymed(NGHY))/cell_dr)) + NGHY;
+  if (j < NGHY) j = NGHY;
+  if (j > Ny + NGHY - 1) j = Ny + NGHY - 1;
+  phib = (real)atan2((double)yp, (double)xp);
+  i = (int)floor((double)((phib - xmed(NGHX))/cell_dphi) + 0.5);
+  i = (((i % Nx) + Nx) % Nx) + NGHX;
+  r = ymed(j); c = cell_cs[i]; sn = cell_sn[i];
+  az = gas_vx[i+j*Pitch_cpu+k*Stride_cpu] + OMEGAFRAME*r;
+  radial = gas_vy[i+j*Pitch_cpu+k*Stride_cpu];
+  gx = radial*c - az*sn;
+  gy = radial*sn + az*c;
+  tau = drag_time*(real)pow((double)(m/m_reference), 1.0/3.0);
+  if (!(tau > 0.0)) return;
+  f = 1.0 - (real)exp(-(double)(dt/tau));
+  if (f > 1.0) f = 1.0;
+  Sys->vx[body] += (gx - Sys->vx[body])*f;
+  Sys->vy[body] += (gy - Sys->vy[body])*f;
+}
+
 /* Every body gathers, planet 0 included; then pairs inside the merge radius
    become one body; then at most one new birth per step. Existing bodies are
    excluded from birth by the same separation test as initial planets. */
 void FormationCoarse(real elapsed) {
   int i, n = Sys->nb;
   if (!enabled) return;
-  for (i = 0; i < n; i++) FormationGather(i, elapsed);
+  INPUT(Fluids[1]->Density); INPUT(Fluids[1]->Vx); INPUT(Fluids[1]->Vy);
+  if (drag_time > 0.0) {
+    INPUT(Fluids[0]->Vx); INPUT(Fluids[0]->Vy);
+    gas_vx = Fluids[0]->Vx->field_cpu;
+    gas_vy = Fluids[0]->Vy->field_cpu;
+  }
+  for (i = 0; i < n; i++) { FormationGather(i, elapsed); FormationDrag(i, elapsed); }
+  OUTPUT(Fluids[1]->Density);   /* the host copy is authoritative again */
   FormationMerge();
   if (embryo_count < FORMATION_MAX_EMBRYOS) FormationBirth(elapsed);
 }
