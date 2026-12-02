@@ -4,6 +4,14 @@
 #define MAXNAMELENGTH 80
 #define WIDESCREEN 80
 #define MAX1D 16384
+/* Spare slots in every planet array. AllocPlanetSystem sizes for the
+   configured planets plus this headroom, so a runtime feature (the
+   formation sink) can add bodies without overrunning the array.
+   Before 2026-12-02 the arrays were sized nb+1 and an 11th body
+   silently overran them, failing at the 12th H2D copy. */
+#ifndef MAXEXTRABODIES
+#define MAXEXTRABODIES 24
+#endif
 #define MAXPRIME 5000
 #define MAX_FIELDS 10
 #define CVNR 1.41

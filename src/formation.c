@@ -5,9 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { FORMATION_MAX_EMBRYOS = 10 };
+#define FORMATION_MAX_EMBRYOS 20
+#if FORMATION_MAX_EMBRYOS > MAXEXTRABODIES
+#error FORMATION_MAX_EMBRYOS exceeds the MAXEXTRABODIES slots in psys.c
+#endif
 static int enabled, embryo = -1, persistent, first_embryo, embryo_count;
-static real threshold = 1.25, radius = 0.07, rate = 0.5;
+static real threshold = 1.25, radius = 0.07, rate = 0.5, seed_mass = 0.0;
 static FILE *events;
 static double gravity_theta = 0.5, gravity_softening = 0.03;
 static double gravity_ax[MAX1D/6], gravity_ay[MAX1D/6];
@@ -68,6 +71,7 @@ void FormationInit(void) {
   if ((e = getenv("FARGO_FORMATION_THRESHOLD"))) threshold = atof(e);
   if ((e = getenv("FARGO_FORMATION_RADIUS"))) radius = atof(e);
   if ((e = getenv("FARGO_FORMATION_RATE"))) rate = atof(e);
+  if ((e = getenv("FARGO_FORMATION_SEED"))) seed_mass = atof(e);
   if ((e = getenv("FARGO_FORMATION_GRAVITY"))) gravity_enabled = atoi(e) != 0;
   if ((e = getenv("FARGO_GRAVITY_THETA"))) gravity_theta = atof(e);
   if ((e = getenv("FARGO_GRAVITY_SOFTENING"))) gravity_softening = atof(e);
@@ -75,8 +79,8 @@ void FormationInit(void) {
       !isfinite(gravity_softening) || gravity_softening <= 0) {
     mastererr("FORMATION gravity requires 0 <= theta <= 1 and positive softening\n"); prs_exit(1);
   }
-  if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0)) {
-    mastererr("FORMATION invalid threshold, radius or rate\n");
+  if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0 && seed_mass >= 0.0)) {
+    mastererr("FORMATION invalid threshold, radius, rate or seed\n");
     prs_exit(1);
   }
   if (snprintf(path, sizeof(path), "%sformation.dat", OUTPUTDIR) >= (int)sizeof(path) ||
@@ -88,8 +92,10 @@ void FormationInit(void) {
   first_embryo = Sys->nb;
   if (gravity_enabled) masterprint("FORMATION mutual Barnes-Hut gravity: theta %.3g, softening %.3g, once per coarse step\n", gravity_theta, gravity_softening);
   enabled = 1;
-  masterprint("FORMATION enabled: illustrative dust1 threshold %.3g, radius %.3g, rate %.3g\n",
-              (double)threshold, (double)radius, (double)rate);
+  masterprint("FORMATION enabled: illustrative dust1 threshold %.3g, radius %.3g, rate %.3g, seed %.3g\n",
+              (double)threshold, (double)radius, (double)rate, (double)seed_mass);
+  masterprint("FORMATION capacity: %d embryos plus %d configured bodies\n",
+              FORMATION_MAX_EMBRYOS, Sys->nb);
 }
 
 static void FormationOne(real elapsed) {
@@ -123,6 +129,21 @@ static void FormationOne(real elapsed) {
   } else { xp = Sys->x[embryo]; yp = Sys->y[embryo]; }
 
   frac = 1.0-exp(-rate*elapsed);
+  if (seed_mass > 0.0 && embryo < 0) {
+    /* Births get an explicit mass instead of a share of the whole capture disc,
+       so a planetesimal can start far below one grid cell's dust content.
+       Growth keeps using the rate-based fraction below. */
+    real mdisc = 0.0, fs;
+    for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
+      real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
+      if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > radius*radius) continue;
+      mdisc += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+    }
+    if (!(mdisc > 0.0)) return;
+    fs = seed_mass/mdisc;
+    if (fs > 1.0) fs = 1.0;
+    frac = fs;
+  }
   for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
     before += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
   OUTPUT(d);

@@ -29,22 +29,22 @@ PlanetarySystem *AllocPlanetSystem(int nb) {
     fprintf (stderr, "Not enough memory to alloc PlanetarySystem.\n");
     prs_exit (1);
   }
-  x    = (real*)malloc(sizeof(real)*(nb+1));
-  y    = (real*)malloc(sizeof(real)*(nb+1));
-  z    = (real*)malloc(sizeof(real)*(nb+1));
-  vx   = (real*)malloc(sizeof(real)*(nb+1));
-  vy   = (real*)malloc(sizeof(real)*(nb+1));
-  vz   = (real*)malloc(sizeof(real)*(nb+1));
-  mass = (real*)malloc(sizeof(real)*(nb+1));
-  acc  = (real*)malloc(sizeof(real)*(nb+1));
+  x    = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
+  y    = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
+  z    = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
+  vx   = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
+  vy   = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
+  vz   = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
+  mass = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
+  acc  = (real*)malloc(sizeof(real)*(nb+1+MAXEXTRABODIES));
   if ((x == NULL) || (y == NULL) || (z == NULL)	      \
       || (vx == NULL) || (vy == NULL) || (vz == NULL) \
       || (acc == NULL) || (mass == NULL)) {
     fprintf (stderr, "Not enough memory to alloc components of planetary system.\n");
     prs_exit (1);
   }
-  feeldisk   = (boolean*)malloc(sizeof(char)*(nb+1));
-  feelothers = (boolean*)malloc(sizeof(char)*(nb+1));
+  feeldisk   = (boolean*)malloc(sizeof(char)*(nb+1+MAXEXTRABODIES));
+  feelothers = (boolean*)malloc(sizeof(char)*(nb+1+MAXEXTRABODIES));
   if ((feeldisk == NULL) || (feelothers == NULL)) {
     fprintf (stderr, "Not enough memory for boolean allocation in PlanetarySystem.\n");
     prs_exit (1);
@@ -89,14 +89,14 @@ PlanetarySystem *AllocPlanetSystem(int nb) {
 
 #ifdef GPU
   int status;
-  status = DevMalloc(&(sys->x_gpu),(sizeof(real)*(nb+1)));
-  status = DevMalloc(&(sys->y_gpu),(sizeof(real)*(nb+1)));
-  status = DevMalloc(&(sys->z_gpu),(sizeof(real)*(nb+1)));
-  status = DevMalloc(&(sys->mass_gpu),(sizeof(real)*(nb+1)));
-//  status = DevMemcpyH2D(sys->x_gpu, sys->x_cpu, sizeof(real)*(nb+1));
-//  status = DevMemcpyH2D(sys->y_gpu, sys->y_cpu, sizeof(real)*(nb+1));
-//  status = DevMemcpyH2D(sys->z_gpu, sys->z_cpu, sizeof(real)*(nb+1));
-//  status = DevMemcpyH2D(sys->mass_gpu, sys->mass_cpu, sizeof(real)*(nb+1));
+  status = DevMalloc(&(sys->x_gpu),(sizeof(real)*(nb+1+MAXEXTRABODIES)));
+  status = DevMalloc(&(sys->y_gpu),(sizeof(real)*(nb+1+MAXEXTRABODIES)));
+  status = DevMalloc(&(sys->z_gpu),(sizeof(real)*(nb+1+MAXEXTRABODIES)));
+  status = DevMalloc(&(sys->mass_gpu),(sizeof(real)*(nb+1+MAXEXTRABODIES)));
+//  status = DevMemcpyH2D(sys->x_gpu, sys->x_cpu, sizeof(real)*(nb+1+MAXEXTRABODIES));
+//  status = DevMemcpyH2D(sys->y_gpu, sys->y_cpu, sizeof(real)*(nb+1+MAXEXTRABODIES));
+//  status = DevMemcpyH2D(sys->z_gpu, sys->z_cpu, sizeof(real)*(nb+1+MAXEXTRABODIES));
+//  status = DevMemcpyH2D(sys->mass_gpu, sys->mass_cpu, sizeof(real)*(nb+1+MAXEXTRABODIES));
 #endif
 
   return sys;
