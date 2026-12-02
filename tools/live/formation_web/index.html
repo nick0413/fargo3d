@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FARGO3D · dust and planet formation</title>
+<style>
+body{margin:0;background:#101523;color:#e7eefa;font:15px system-ui}main{max-width:1250px;margin:auto;padding:22px}h1{font-size:24px;margin:0 0 6px}p{color:#aab9d1}button,select{background:#26364d;color:white;border:1px solid #526782;border-radius:5px;padding:8px;margin:4px}.layout{display:grid;grid-template-columns:minmax(300px,620px) minmax(300px,1fr);gap:20px}section{background:#192338;border-radius:8px;padding:14px}canvas{width:100%;background:#080d17}#disk{aspect-ratio:1}#profile{height:220px}small{color:#9eacc1}@media(max-width:800px){.layout{grid-template-columns:1fr}}
+</style></head><body><main><h1>Dust and planet formation</h1>
+<p>Illustrative model: dust-rich regions create an embryo that grows by collecting dust. Rates are accelerated for demonstration.</p>
+<div><label>Display <select id="field"><option value="0">Gas density</option><option value="3" selected>Dust 1 · St 0.1</option><option value="4">Dust 2 · St 1</option><option value="5">Dust 3 · St 10</option></select></label>
+<button id="pause">Pause simulation</button> <span id="status">Connecting…</span></div>
+<div class="layout"><section><canvas id="disk" width="480" height="480"></canvas><small>White: initial planet · cyan: formed embryo · black centre: outside simulated disk</small></section>
+<section><h2>Radial density profile</h2><canvas id="profile" width="500" height="220"></canvas><p id="stats">Waiting for frames…</p><small>Radius in code units; 1 = Jupiter’s orbital distance. The plotted profile and disk use the same field and frame. Formation and growth are simplified.</small></section></div></main>
+<script>
+const disk=document.querySelector('#disk'), profile=document.querySelector('#profile'), field=document.querySelector('#field'), status=document.querySelector('#status'), stats=document.querySelector('#stats'), pause=document.querySelector('#pause');
+let frame=null, stopped=false, busy=false;
+function draw(f) {
+ const d=new DataView(f), version=d.getUint16(4,true), nx=d.getUint32(16,true), ny=d.getUint32(20,true), nf=d.getUint32(28,true), np=d.getUint32(64,true), bytes=d.getUint32(68,true), off=80+np*56, n=nx*ny;
+ if(d.getUint32(0,true)!==0x44334746 || version!==2 || nf!==6 || bytes!==nf*n*4 || off+bytes!==f.byteLength) throw Error('Unsupported or incomplete formation frame');
+ const data=new Float32Array(f,off+Number(field.value)*n*4,n), means=new Float64Array(ny);let lo=Infinity,hi=-Infinity;
+ for(let j=0;j<ny;j++){let sum=0;for(let i=0;i<nx;i++){const v=data[j*nx+i];sum+=v;if(v>0){const q=Math.log10(v);lo=Math.min(lo,q);hi=Math.max(hi,q)}}means[j]=sum/nx}
+ const ctx=disk.getContext('2d'), w=disk.width, h=disk.height, img=ctx.createImageData(w,h), span=Math.max(hi-lo,1e-6);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){const a=(x-w/2)/(w/2)*2.62,b=(h/2-y)/(h/2)*2.62,r=Math.hypot(a,b),p=4*(y*w+x);img.data[p+3]=255;if(r<.4||r>2.5)continue;let phi=Math.atan2(b,a),i=Math.floor((phi+Math.PI)/(2*Math.PI)*nx),j=Math.floor((r-.4)/2.1*ny);const v=data[Math.min(ny-1,j)*nx+Math.min(nx-1,i)], q=Math.max(0,Math.min(1,(Math.log10(Math.max(v,1e-30))-lo)/span));img.data[p]=Math.floor(255*Math.min(1,q*1.7));img.data[p+1]=Math.floor(240*Math.max(0,(q-.3)/.7));img.data[p+2]=Math.floor(140*Math.max(0,(q-.65)/.35));}
+ ctx.putImageData(img,0,0);for(let p=0;p<np;p++){let x=d.getFloat64(80+p*56,true),y=d.getFloat64(88+p*56,true);ctx.beginPath();ctx.arc(w/2+x/2.62*w/2,h/2-y/2.62*h/2,p?6:5,0,2*Math.PI);ctx.fillStyle=p?'#6fffea':'white';ctx.fill();}
+ const pc=profile.getContext('2d'), pw=profile.width,ph=profile.height;pc.clearRect(0,0,pw,ph);pc.strokeStyle='#7ddad6';pc.beginPath();let max=Math.max(...means)*1.05||1;for(let j=0;j<ny;j++){const x=35+j/(ny-1)*(pw-45),y=ph-25-means[j]/max*(ph-40);j?pc.lineTo(x,y):pc.moveTo(x,y)}pc.stroke();pc.fillStyle='#b5c5d9';pc.font='12px system-ui';pc.fillText('0.4',30,ph-7);pc.fillText('2.5',pw-30,ph-7);pc.fillText('radius',pw/2-15,ph-7);pc.fillText('max '+max.toExponential(2),38,15);
+ const t=d.getFloat64(32,true), m=np>1?d.getFloat64(80+56+48,true):0;stats.textContent=`Time ${t.toFixed(2)} code units · ${(t/(2*Math.PI)).toFixed(2)} reference orbits · ${np>1?'Embryo mass '+m.toExponential(3)+' stellar masses':'Waiting for embryo'}`;
+}
+async function refresh(){if(busy)return;busy=true;try{const [m,r]=await Promise.all([fetch('/meta').then(x=>x.json()),fetch('/frame')]);if(!r.ok)throw Error('Waiting for simulation frames');frame=await r.arrayBuffer();draw(frame);stopped=m.sim_stopped;pause.textContent=stopped?'Resume simulation':'Pause simulation';status.textContent=m.sim_alive?'Live · '+m.count+' recent frames':'Simulation stopped';}catch(e){status.textContent=e.message}finally{busy=false}}
+field.onchange=()=>{if(frame)draw(frame)};pause.onclick=async()=>{await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:stopped?'sim_run':'sim_stop'})});refresh()};setInterval(refresh,500);refresh();
+</script></body></html>
