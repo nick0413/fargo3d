@@ -10,7 +10,9 @@
 #if FORMATION_MAX_EMBRYOS > MAXEXTRABODIES
 #error FORMATION_MAX_EMBRYOS exceeds the MAXEXTRABODIES slots in psys.c
 #endif
-static int enabled, persistent, embryo_count;
+static int enabled, persistent, configured_bodies;
+/* The cap is on bodies ALIVE, not on bodies ever born: a merge frees a slot
+   and the disc can seed a replacement (Nicolas, 2026-12-02). */
 static real threshold = 1.25, radius = 0.07, rate = 0.5, seed_mass = 0.0;
 /* gather law: dm = sweep * Sigma * r_cap * dt, linear in the capture radius */
 static real sweep = 0.02, m_reference = 1.0e-3, r_max_cap = 0.0;
@@ -142,6 +144,7 @@ void FormationInit(void) {
   if (gravity_enabled) masterprint("FORMATION mutual Barnes-Hut gravity: theta %.3g, softening %.3g, once per coarse step\n", gravity_theta, gravity_softening);
   if (boost > 1.0) masterprint("FORMATION encounter boost: x%.4g for pairs closer than %.4g with both masses <= %.3g\n",
                                (double)boost, (double)boost_range, (double)boost_maxmass);
+  configured_bodies = Sys->nb;
   enabled = 1;
   masterprint("FORMATION enabled: illustrative dust1 threshold %.3g, radius %.3g, rate %.3g, seed %.3g\n",
               (double)threshold, (double)radius, (double)rate, (double)seed_mass);
@@ -154,8 +157,8 @@ void FormationInit(void) {
   if (merge_enabled) masterprint("FORMATION merge: bodies closer than %.4g become one, %s\n",
                                   (double)merge_radius,
                                   merge_vmax > 0.0 ? "speed guard on" : "no speed limit");
-  masterprint("FORMATION capacity: %d embryos plus %d configured bodies\n",
-              FORMATION_MAX_EMBRYOS, Sys->nb);
+  masterprint("FORMATION capacity: up to %d planetesimals alive at once, plus %d configured bodies\n",
+              FORMATION_MAX_EMBRYOS, configured_bodies);
 }
 
 /* ---- cell / disc overlap --------------------------------------------------
@@ -457,7 +460,6 @@ static void FormationBirth(real elapsed) {
   if (!(dm > 0.0)) return;
   {
     int embryo = Sys->nb++;
-    embryo_count++;
     Sys->x[embryo] = xp; Sys->y[embryo] = yp; Sys->z[embryo] = 0.0;
     Sys->vx[embryo] = dpx/dm; Sys->vy[embryo] = dpy/dm; Sys->vz[embryo] = 0.0;
     Sys->mass[embryo] = dm; Sys->acc[embryo] = 0.0;
@@ -500,9 +502,7 @@ static void MergeBodies(int i, int j) {
           (double)Sys->x[i], (double)Sys->y[i]);
   masterprint("FORMATION merge: body %d absorbed %d, mass %.8g at t %.8g\n",
               i, j, (double)m, (double)PhysicalTime);
-  RemoveBody(j);
-  /* embryo_count is NOT decremented: the cap counts planetesimals born, so a
-     closed population can only shrink once the cap is reached. */
+  RemoveBody(j);   /* the cap is on bodies alive, so this frees a slot */
   gravity_cached = 0;      /* the cached accelerations refer to the old body list */
   fflush(events);
 }
@@ -588,7 +588,7 @@ void FormationCoarse(real elapsed) {
   }
   {
     double t0 = NowSec();
-    if (embryo_count < FORMATION_MAX_EMBRYOS) FormationBirth(elapsed);
+    if (Sys->nb - configured_bodies < FORMATION_MAX_EMBRYOS) FormationBirth(elapsed);
     t_birth += NowSec() - t0;
   }
   if (++t_steps % 200 == 0)
