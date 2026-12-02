@@ -497,7 +497,7 @@ export function computeRange(f: Frame, fieldIdx: number, scale: 'log' | 'linear'
 
 export function paintOverlay(
   ctx: CanvasRenderingContext2D, f: Frame,
-  opts: { frame: 'rot' | 'inertial'; arrows: boolean; showGrid: boolean; field: number; orbits: boolean },
+  opts: { frame: 'rot' | 'inertial'; arrows: boolean; gravity: boolean; showGrid: boolean; field: number; orbits: boolean },
 ) {
   const W = ctx.canvas.width, H = ctx.canvas.height;
   const SCL = W / (2 * 2.62), CX = W / 2, CY = H / 2;
@@ -546,6 +546,60 @@ export function paintOverlay(
           ctx.stroke();
         }
       }
+    }
+  }
+
+  if (opts.gravity && f.planets.length) {
+    /* Acceleration from the planet bodies alone. The central star is not a body in
+       the frame, so nothing here includes the Keplerian 1/r^2 -- what is drawn is
+       only the pull the planets add on top of it. G = 1 in code units, and the
+       softening keeps a planet's own cell from throwing an infinite arrow. */
+    const cc = Math.cos(dth), ss = Math.sin(dth);
+    const bodies = f.planets.filter(p => p.m > 0).map(p => ({
+      x: cc * p.x - ss * p.y, y: ss * p.x + cc * p.y, m: p.m,
+    }));
+    const EPS2 = 0.02 * 0.02;
+    const pts: { x: number; y: number; ux: number; uy: number; a: number }[] = [];
+    for (let j = 6; j < ny; j += 6) {
+      const r = RMIN + (j + 0.5) * dr;
+      for (let i = 0; i < nx; i += 10) {
+        const phi = -Math.PI + (i + 0.5) * dphi;
+        const x = Math.cos(phi) * r, y = Math.sin(phi) * r;
+        let ax = 0, ay = 0;
+        for (const b of bodies) {
+          const dx = x - b.x, dy = y - b.y;
+          const d2 = dx * dx + dy * dy + EPS2;
+          const k = b.m / (d2 * Math.sqrt(d2));
+          ax += k * dx; ay += k * dy;
+        }
+        const a = Math.hypot(ax, ay);
+        if (a > 0) pts.push({ x, y, ux: ax / a, uy: ay / a, a });
+      }
+    }
+    if (pts.length) {
+      const sortedA = pts.map(q => q.a).sort((p, q) => p - q);
+      const amax = Math.max(1e-30, sortedA[Math.floor(0.97 * sortedA.length)]);
+      const path = new Path2D();
+      for (const q of pts) {
+        const len = 40 * Math.sqrt(Math.min(q.a / amax, 1));
+        if (len < 1.5) continue;                       /* too weak to read, leave it out */
+        const x0 = CX + q.x * SCL, y0 = CY - q.y * SCL;
+        const ax = q.ux * len, ay = q.uy * len;
+        const x1 = x0 + ax, y1 = y0 - ay;
+        path.moveTo(x0, y0); path.lineTo(x1, y1);
+        const ang = Math.atan2(-ay, ax), hl = Math.min(6, 1.6 + len * 0.22), sp = 0.45;
+        path.moveTo(x1, y1);
+        path.lineTo(x1 - hl * Math.cos(ang - sp), y1 - hl * Math.sin(ang - sp));
+        path.moveTo(x1, y1);
+        path.lineTo(x1 - hl * Math.cos(ang + sp), y1 - hl * Math.sin(ang + sp));
+      }
+      /* dark underlay first: amber on its own vanishes against the outer orange field */
+      ctx.strokeStyle = 'rgba(4,7,12,0.62)';
+      ctx.lineWidth = 3;
+      ctx.stroke(path);
+      ctx.strokeStyle = 'rgba(255,224,130,0.95)';
+      ctx.lineWidth = 1.15;
+      ctx.stroke(path);
     }
   }
 

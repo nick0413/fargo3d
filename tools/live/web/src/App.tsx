@@ -124,6 +124,7 @@ export default function App() {
   const [cscale, setCscale] = useState<'log' | 'linear'>('log')
   const [frameMode, setFrameMode] = useState<'rot' | 'inertial'>('rot')
   const [arrows, setArrows] = useState(false)
+  const [grav, setGrav] = useState(false)
   const [grid, setGrid] = useState(false)
   const [orbits, setOrbits] = useState(false)
   const [fieldIdx, setFieldIdx] = useState(0)
@@ -141,13 +142,13 @@ export default function App() {
   const lastFetchMs = useRef(0)
   const rateHist = useRef<[number, number][]>([])
   const lastProfAt = useRef(0)
-  const opts = useRef({ frameMode: 'rot' as 'rot' | 'inertial', cscale: 'log' as 'log' | 'linear', fieldIdx: 0, arrows: false, grid: false, orbits: false })
+  const opts = useRef({ frameMode: 'rot' as 'rot' | 'inertial', cscale: 'log' as 'log' | 'linear', fieldIdx: 0, arrows: false, gravity: false, grid: false, orbits: false })
   const ctl = useRef({ playing: false, follow: true, dir: 1, fps: 3 })
   const [, bump] = useReducer((x: number) => x + 1, 0)
   const lastBump = useRef(0)
 
   useEffect(() => { ctl.current = { playing, follow, dir, fps } }, [playing, follow, dir, fps])
-  useEffect(() => { opts.current = { frameMode, cscale, fieldIdx, arrows, grid, orbits } }, [frameMode, cscale, fieldIdx, arrows, grid, orbits])
+  useEffect(() => { opts.current = { frameMode, cscale, fieldIdx, arrows, gravity: grav, grid, orbits } }, [frameMode, cscale, fieldIdx, arrows, grav, grid, orbits])
 
   useEffect(() => {
     if (!glCanvas.current) return
@@ -162,7 +163,7 @@ export default function App() {
     const f = cur.current
     if (!f) return
     try {
-      const o = { frame: opts.current.frameMode, scale: opts.current.cscale, arrows: opts.current.arrows, showGrid: opts.current.grid, field: opts.current.fieldIdx, orbits: opts.current.orbits }
+      const o = { frame: opts.current.frameMode, scale: opts.current.cscale, arrows: opts.current.arrows, gravity: opts.current.gravity, showGrid: opts.current.grid, field: opts.current.fieldIdx, orbits: opts.current.orbits }
       const ov = ovCanvas.current?.getContext('2d')
       if (glRef.current) {
         const range = computeRange(f, opts.current.fieldIdx, o.scale)
@@ -237,7 +238,7 @@ export default function App() {
     return () => { alive = false }
   }, [drawAt])
 
-  useEffect(() => { paint() }, [frameMode, cscale, fieldIdx, arrows, grid, orbits, paint])
+  useEffect(() => { paint() }, [frameMode, cscale, fieldIdx, arrows, grav, grid, orbits, paint])
   useEffect(() => { lastProfAt.current = 0; paint() }, [fieldIdx, paint])
 
   useEffect(() => {
@@ -408,6 +409,7 @@ export default function App() {
 
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button className={btn(arrows)} onClick={() => setArrows(!arrows)}>flow ⟨v⟩</button>
+              <button className={btn(grav)} onClick={() => setGrav(!grav)} title="Acceleration from the planet bodies only; the central star is excluded">gravity</button>
               <button className={btn(orbits)} onClick={() => setOrbits(!orbits)} title="Instantaneous two-body osculating ellipses; not the recorded path">orbits</button>
               <button className={btn(grid)} onClick={() => setGrid(!grid)}>grid</button>
               <button className={btn()} onClick={simToggle}>{meta?.sim_stopped ? 'sim run' : 'sim stop'}</button>
