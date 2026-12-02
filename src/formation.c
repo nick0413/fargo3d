@@ -9,8 +9,10 @@
 #if FORMATION_MAX_EMBRYOS > MAXEXTRABODIES
 #error FORMATION_MAX_EMBRYOS exceeds the MAXEXTRABODIES slots in psys.c
 #endif
-static int enabled, embryo = -1, persistent, first_embryo, embryo_count;
+static int enabled, persistent, embryo_count;
 static real threshold = 1.25, radius = 0.07, rate = 0.5, seed_mass = 0.0;
+/* gather law: dm = sweep * Sigma * r_cap * dt, linear in the capture radius */
+static real sweep = 0.02, m_reference = 1.0e-3, r_min_cell = 0.0, r_max_cap = 0.0;
 static FILE *events;
 static double gravity_theta = 0.5, gravity_softening = 0.03;
 static double gravity_ax[MAX1D/6], gravity_ay[MAX1D/6];
@@ -72,6 +74,9 @@ void FormationInit(void) {
   if ((e = getenv("FARGO_FORMATION_RADIUS"))) radius = atof(e);
   if ((e = getenv("FARGO_FORMATION_RATE"))) rate = atof(e);
   if ((e = getenv("FARGO_FORMATION_SEED"))) seed_mass = atof(e);
+  if ((e = getenv("FARGO_FORMATION_SWEEP"))) sweep = atof(e);
+  if ((e = getenv("FARGO_FORMATION_MREF"))) m_reference = atof(e);
+  if ((e = getenv("FARGO_FORMATION_RMAX"))) r_max_cap = atof(e);
   if ((e = getenv("FARGO_FORMATION_GRAVITY"))) gravity_enabled = atoi(e) != 0;
   if ((e = getenv("FARGO_GRAVITY_THETA"))) gravity_theta = atof(e);
   if ((e = getenv("FARGO_GRAVITY_SOFTENING"))) gravity_softening = atof(e);
@@ -79,7 +84,10 @@ void FormationInit(void) {
       !isfinite(gravity_softening) || gravity_softening <= 0) {
     mastererr("FORMATION gravity requires 0 <= theta <= 1 and positive softening\n"); prs_exit(1);
   }
-  if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0 && seed_mass >= 0.0)) {
+  r_min_cell = ymed(NGHY+1) - ymed(NGHY);
+  if (!(r_max_cap > 0.0)) r_max_cap = 2.0*radius;
+  if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0 && seed_mass >= 0.0 &&
+        sweep > 0.0 && m_reference > 0.0 && r_max_cap > r_min_cell)) {
     mastererr("FORMATION invalid threshold, radius, rate or seed\n");
     prs_exit(1);
   }
@@ -89,51 +97,122 @@ void FormationInit(void) {
     prs_exit(1);
   }
   fprintf(events, "# time event planet dm mass x y dpx dpy dust_before dust_after px_before py_before px_after py_after\n");
-  first_embryo = Sys->nb;
   if (gravity_enabled) masterprint("FORMATION mutual Barnes-Hut gravity: theta %.3g, softening %.3g, once per coarse step\n", gravity_theta, gravity_softening);
   enabled = 1;
   masterprint("FORMATION enabled: illustrative dust1 threshold %.3g, radius %.3g, rate %.3g, seed %.3g\n",
               (double)threshold, (double)radius, (double)rate, (double)seed_mass);
+  masterprint("FORMATION gather: every body, dm = %.4g * Sigma * r * dt, "
+              "r = %.4g*(m/%.3g)^(1/3) clamped to [%.5g, %.4g]\n",
+              (double)sweep, (double)radius, (double)m_reference,
+              (double)r_min_cell, (double)r_max_cap);
   masterprint("FORMATION capacity: %d embryos plus %d configured bodies\n",
               FORMATION_MAX_EMBRYOS, Sys->nb);
 }
 
-static void FormationOne(real elapsed) {
+/* Capture radius from the body's own mass: r = radius * (m/m_reference)^(1/3).
+   radius is the old fixed value, now assigned to a body of m_reference (a
+   Jupiter mass). Floored at one radial cell, because a disc smaller than a cell
+   contains no cell to sample, and capped so a giant cannot widen its reach
+   without limit. */
+static real CaptureRadius(real m) {
+  real r = radius * (real)pow((double)(m / m_reference), 1.0 / 3.0);
+  if (!(r > r_min_cell)) r = r_min_cell;
+  if (r > r_max_cap) r = r_max_cap;
+  return r;
+}
+
+/* Gather dust for ONE body. Planet 0 is included: every body eats.
+   The body removes the same fraction of every cell inside its capture disc,
+   and that fraction is sweep*dt/(PI*r), so the gathered mass per step is
+   dm = sweep * Sigma_local * r * dt -- linear in the capture radius. With
+   r ~ m^(1/3) this gives dm/dt ~ m^(1/3): each unit of added mass buys less
+   capture than the last, and m grows like t^1.5 rather than exponentially. */
+static void FormationGather(int body, real dt) {
+  int i, j, k = NGHZ;
+  real *rho, *vphi, *vr, frac, xp, yp, rcap, mdisc = 0.0;
+  real dm = 0.0, dpx = 0.0, dpy = 0.0, before = 0.0, after = 0.0;
+  real mass = Sys->mass[body], old, total, oldpx, oldpy;
+  Field *fd, *fx, *fy;
+  if (!enabled || !(mass > 0.0)) return;
+  fd = Fluids[1]->Density; fx = Fluids[1]->Vx; fy = Fluids[1]->Vy;
+  INPUT(fd); INPUT(fx); INPUT(fy);
+  rho = fd->field_cpu; vphi = fx->field_cpu; vr = fy->field_cpu;
+  xp = Sys->x[body]; yp = Sys->y[body];
+  rcap = CaptureRadius(mass);
+  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
+    real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
+    if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > rcap*rcap) continue;
+    mdisc += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+  }
+  if (!(mdisc > 0.0)) return;
+  frac = sweep*dt/(3.14159265358979323846*rcap);
+  if (frac > 1.0) frac = 1.0;
+  if (!(frac > 0.0)) return;
+  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
+    before += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+  OUTPUT(fd);
+  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
+    int idx = i+j*Pitch_cpu+k*Stride_cpu;
+    int ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
+    real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
+    real cm, az, radial;
+    if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > rcap*rcap) continue;
+    cm = frac * rho[idx] * Vol(i,j,k);
+    az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
+    radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
+    dm += cm;
+    dpx += cm*(radial*cos(phi)-az*sin(phi));
+    dpy += cm*(radial*sin(phi)+az*cos(phi));
+    rho[idx] *= 1.0-frac;
+  }
+  for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
+    after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
+  if (!(dm > 0.0)) return;
+  old = Sys->mass[body]; total = old+dm;
+  oldpx = old*Sys->vx[body]; oldpy = old*Sys->vy[body];
+  Sys->vx[body] = (old*Sys->vx[body]+dpx)/total;
+  Sys->vy[body] = (old*Sys->vy[body]+dpy)/total;
+  Sys->mass[body] = total;
+  fprintf(events, "%.17g growth %d %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g\n",
+          (double)PhysicalTime, body, (double)dm, (double)total, (double)xp, (double)yp,
+          (double)dpx, (double)dpy, (double)before, (double)after, (double)oldpx, (double)oldpy,
+          (double)(Sys->mass[body]*Sys->vx[body]), (double)(Sys->mass[body]*Sys->vy[body]));
+  fflush(events);
+}
+
+/* Birth: locate the strongest dust peak, wait for it to persist, then create a
+   body with the explicit seed mass taken from the dust around it. */
+static void FormationBirth(real elapsed) {
   int i, j, k = NGHZ, best_i = -1, best_j = -1;
   real best = threshold, xp, yp, dm = 0.0, dpx = 0.0, dpy = 0.0;
-  real *rho, *vphi, *vr, frac, before = 0.0, after = 0.0;
+  real *rho, *vphi, *vr, frac, before = 0.0, after = 0.0, mdisc = 0.0;
   Field *d, *xv, *yv;
   if (!enabled) return;
   d = Fluids[1]->Density; xv = Fluids[1]->Vx; yv = Fluids[1]->Vy;
   INPUT(d); INPUT(xv); INPUT(yv);
   rho = d->field_cpu; vphi = xv->field_cpu; vr = yv->field_cpu;
-  if (embryo < 0) {
-    for (j = NGHY; j < Ny + NGHY; j++) {
-      real mean = 0.0;
-      for (i = NGHX; i < Nx + NGHX; i++) mean += rho[i+j*Pitch_cpu+k*Stride_cpu];
-      mean /= Nx;
-      if (!(mean > 0.0)) continue;
-      for (i = NGHX; i < Nx + NGHX; i++) {
-        real phi = xmed(i), r = ymed(j), x = r*cos(phi), y = r*sin(phi);
-        real ratio = rho[i+j*Pitch_cpu+k*Stride_cpu] / mean;
-        int p, near = 0;
-        for (p = 0; p < Sys->nb; p++)
-          if (hypot(x-Sys->x[p], y-Sys->y[p]) < 2.0*radius) near = 1;
-        if (!near && ratio > best) { best = ratio; best_i = i; best_j = j; }
-      }
+  for (j = NGHY; j < Ny + NGHY; j++) {
+    real mean = 0.0;
+    for (i = NGHX; i < Nx + NGHX; i++) mean += rho[i+j*Pitch_cpu+k*Stride_cpu];
+    mean /= Nx;
+    if (!(mean > 0.0)) continue;
+    for (i = NGHX; i < Nx + NGHX; i++) {
+      real phi = xmed(i), r = ymed(j), x = r*cos(phi), y = r*sin(phi);
+      real ratio = rho[i+j*Pitch_cpu+k*Stride_cpu] / mean;
+      int p, near = 0;
+      for (p = 0; p < Sys->nb; p++)
+        if (hypot(x-Sys->x[p], y-Sys->y[p]) < 2.0*radius) near = 1;
+      if (!near && ratio > best) { best = ratio; best_i = i; best_j = j; }
     }
-    if (best_i < 0) { persistent = 0; return; }
-    xp = ymed(best_j)*cos(xmed(best_i));
-    yp = ymed(best_j)*sin(xmed(best_i));
-    if (++persistent < 3) return;
-  } else { xp = Sys->x[embryo]; yp = Sys->y[embryo]; }
+  }
+  if (best_i < 0) { persistent = 0; return; }
+  xp = ymed(best_j)*cos(xmed(best_i));
+  yp = ymed(best_j)*sin(xmed(best_i));
+  if (++persistent < 3) return;
 
   frac = 1.0-exp(-rate*elapsed);
-  if (seed_mass > 0.0 && embryo < 0) {
-    /* Births get an explicit mass instead of a share of the whole capture disc,
-       so a planetesimal can start far below one grid cell's dust content.
-       Growth keeps using the rate-based fraction below. */
-    real mdisc = 0.0, fs;
+  if (seed_mass > 0.0) {
+    real fs;
     for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++) {
       real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
       if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > radius*radius) continue;
@@ -151,21 +230,21 @@ static void FormationOne(real elapsed) {
     int idx = i+j*Pitch_cpu+k*Stride_cpu;
     int ip = (i + 1 == Nx + NGHX) ? NGHX : i + 1;
     real r = ymed(j), phi = xmed(i), x = r*cos(phi), y = r*sin(phi);
-    real mass, az, radial;
+    real cm, az, radial;
     if ((x-xp)*(x-xp)+(y-yp)*(y-yp) > radius*radius) continue;
-    mass = frac * rho[idx] * Vol(i,j,k);
+    cm = frac * rho[idx] * Vol(i,j,k);
     az = 0.5*(vphi[idx] + vphi[ip+j*Pitch_cpu+k*Stride_cpu]) + OMEGAFRAME*r;
     radial = 0.5*(vr[idx] + vr[idx+Pitch_cpu]);
-    dm += mass;
-    dpx += mass*(radial*cos(phi)-az*sin(phi));
-    dpy += mass*(radial*sin(phi)+az*cos(phi));
+    dm += cm;
+    dpx += cm*(radial*cos(phi)-az*sin(phi));
+    dpy += cm*(radial*sin(phi)+az*cos(phi));
     rho[idx] *= 1.0-frac;
   }
   for (j = NGHY; j < Ny + NGHY; j++) for (i = NGHX; i < Nx + NGHX; i++)
     after += rho[i+j*Pitch_cpu+k*Stride_cpu]*Vol(i,j,k);
   if (!(dm > 0.0)) return;
-  if (embryo < 0) {
-    embryo = Sys->nb++;
+  {
+    int embryo = Sys->nb++;
     embryo_count++;
     Sys->x[embryo] = xp; Sys->y[embryo] = yp; Sys->z[embryo] = 0.0;
     Sys->vx[embryo] = dpx/dm; Sys->vy[embryo] = dpy/dm; Sys->vz[embryo] = 0.0;
@@ -176,31 +255,15 @@ static void FormationOne(real elapsed) {
             (double)dpx, (double)dpy, (double)before, (double)after,
             (double)(Sys->mass[embryo]*Sys->vx[embryo]), (double)(Sys->mass[embryo]*Sys->vy[embryo]));
     masterprint("FORMATION birth planet %d mass %.8g at t %.8g\n", embryo, (double)dm, (double)PhysicalTime);
-  } else {
-    real old = Sys->mass[embryo], total = old+dm;
-    real oldpx = old*Sys->vx[embryo], oldpy = old*Sys->vy[embryo];
-    Sys->vx[embryo] = (old*Sys->vx[embryo]+dpx)/total;
-    Sys->vy[embryo] = (old*Sys->vy[embryo]+dpy)/total;
-    Sys->mass[embryo] = total;
-    fprintf(events, "%.17g growth %d %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g\n",
-            (double)PhysicalTime, embryo, (double)dm, (double)total, (double)xp, (double)yp,
-            (double)dpx, (double)dpy, (double)before, (double)after, (double)oldpx, (double)oldpy,
-            (double)(Sys->mass[embryo]*Sys->vx[embryo]), (double)(Sys->mass[embryo]*Sys->vy[embryo]));
   }
   fflush(events);
 }
 
-/* Grow each existing embryo, then consider at most one new birth per step.
+/* Every body gathers, planet 0 included, then at most one new birth per step.
    Existing bodies are excluded by the same separation test as initial planets. */
 void FormationCoarse(real elapsed) {
-  int i;
+  int i, n = Sys->nb;
   if (!enabled) return;
-  for (i = 0; i < embryo_count; i++) {
-    embryo = first_embryo + i;
-    FormationOne(elapsed);
-  }
-  if (embryo_count < FORMATION_MAX_EMBRYOS) {
-    embryo = -1;
-    FormationOne(elapsed);
-  }
+  for (i = 0; i < n; i++) FormationGather(i, elapsed);
+  if (embryo_count < FORMATION_MAX_EMBRYOS) FormationBirth(elapsed);
 }

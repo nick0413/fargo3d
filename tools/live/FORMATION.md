@@ -41,18 +41,35 @@ row's azimuthal mean, separated from existing planets by at least 0.14 code
 length units. A qualifying peak must exist for three consecutive coarse steps;
 it need not be the same peak each time. Once the three-step condition is met,
 further qualifying peaks can produce additional births on successive steps;
-the counter resets only when no qualifying peak exists. At most ten additional
-planetesimals can form, at most one per coarse step. Each begins at the selected peak and
-receives the mass and weighted momentum of the dust removed within a 0.07
-radius. Bodies subsequently grow from nearby dust using the same accelerated
-sink. The event ledger is `output/formation.dat` in the run directory.
+the counter resets only when no qualifying peak exists. At most twenty additional
+planetesimals can form, at most one per coarse step. Each begins at the selected
+peak with an explicit seed mass, `FARGO_FORMATION_SEED`, taken from the dust and
+momentum inside `FARGO_FORMATION_RADIUS`.
 
-Defaults can be changed before launch using `FARGO_FORMATION_THRESHOLD`,
-`FARGO_FORMATION_RADIUS`, and `FARGO_FORMATION_RATE` (default 1.25, 0.07,
-0.5 respectively). This is a scripted threshold and sink, not self-gravity
-or a resolved particle-collapse model. The sink approximates velocity on a
-staggered grid and relocates mass to a point, so it is not an exact
-angular-momentum-conserving model.
+Every body then gathers dust at each coarse step, the configured planet
+included. The gathered mass is
+
+```
+dm = SWEEP * Sigma_local * r * dt        r = RADIUS * (m / MREF)^(1/3)
+```
+
+where `Sigma_local` is the mean surface density inside the capture disc and the
+radius is clamped between one radial cell and `FARGO_FORMATION_RMAX`. The
+gathered mass is linear in the capture radius while the radius grows as the
+cube root of mass, so each extra unit of mass buys less capture than the last:
+a small body grows quickly and a planet-sized body barely moves. Since the body
+removes the dust it captures, one that clears its neighbourhood then starves
+until drift refills it. The event ledger is `output/formation.dat` in the run
+directory; it now carries a row per body per step, planet 0 included.
+
+Defaults can be changed before launch: `FARGO_FORMATION_THRESHOLD` (1.25),
+`FARGO_FORMATION_RADIUS` (0.07), `FARGO_FORMATION_SEED` (0, meaning the birth
+takes `FARGO_FORMATION_RATE`-driven share instead), `FARGO_FORMATION_SWEEP`
+(0.02), `FARGO_FORMATION_MREF` (1e-3, a Jupiter mass), `FARGO_FORMATION_RMAX`
+(2 x RADIUS) and `FARGO_FORMATION_RATE` (0.5). This is a scripted threshold and
+sink, not self-gravity or a resolved particle-collapse model. The sink
+approximates velocity on a staggered grid and relocates mass to a point, so it
+is not an exact angular-momentum-conserving model.
 
 Formation mode also enables softened Barnes–Hut gravity between all planet
 bodies, including the initial planet. It replaces their usual direct
