@@ -567,7 +567,11 @@ export function paintOverlay(
         const x = Math.cos(phi) * r, y = Math.sin(phi) * r;
         let ax = 0, ay = 0;
         for (const b of bodies) {
-          const dx = x - b.x, dy = y - b.y;
+          /* Acceleration AT the sample point points from the sample TOWARD the body:
+             a = -G m (p - p_b)/|p - p_b|^3. Taking (p - p_b) with a positive sign, as
+             this did at first, draws a repulsive field that points away from every
+             body. Originals and the sign check are in the skill. */
+          const dx = b.x - x, dy = b.y - y;
           const d2 = dx * dx + dy * dy + EPS2;
           const k = b.m / (d2 * Math.sqrt(d2));
           ax += k * dx; ay += k * dy;
