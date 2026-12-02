@@ -15,14 +15,23 @@ static int enabled, persistent, configured_bodies;
    and the disc can seed a replacement (Nicolas, 2026-12-02). */
 static real threshold = 1.25, radius = 0.07, rate = 0.5, seed_mass = 0.0;
 /* gather law: dm = sweep * Sigma * r_cap * dt, linear in the capture radius */
-static real sweep = 0.02, m_reference = 1.0e-3, r_max_cap = 0.0;
+/* Capture disc = RHILL_FACTOR x the body's Hill radius, and the body removes
+   GATHER_FRAC of everything inside it per coarse step. Together these make
+   dm proportional to r^2, hence dm/dt ~ m^(2/3): still a diminishing return
+   on added mass, but twice as steep as the old linear-in-r law, so a body
+   that pulls ahead keeps pulling ahead fast enough to become a giant. */
+static real rhill_factor = 2.0, gather_frac = 0.05;
+static real m_reference = 1.0e-3, r_max_cap = 0.0;
 static real cell_dr = 0.0, cell_dphi = 0.0;
 /* cos/sin of every azimuth index, computed once: the gather loops touch
    millions of cells per step and libm trig dominated the CPU time. */
 static real *cell_cs = NULL, *cell_sn = NULL;
 /* non-physical encounter booster: gravity between two light bodies inside
    boost_range is multiplied by up to boost */
-static real boost = 1.0, boost_range = 0.05, boost_maxmass = 1.0e-4;
+/* Nicolas 2026-12-02: make the small-body encounter boost bite. K applies to
+   pairs both below maxmass, which now reaches Saturn so a growing giant does
+   not lose the boost while it is still accreting. */
+static real boost = 10.0, boost_range = 0.06, boost_maxmass = 3.0e-4;
 /* merge rule: two bodies closer than merge_radius become one. merge_vmax is a
    speed guard in code units; 0 means no speed limit at all, because a
    collision is a geometric event, not a gravitationally bound one. */
@@ -100,7 +109,8 @@ void FormationInit(void) {
   if ((e = getenv("FARGO_FORMATION_RADIUS"))) radius = atof(e);
   if ((e = getenv("FARGO_FORMATION_RATE"))) rate = atof(e);
   if ((e = getenv("FARGO_FORMATION_SEED"))) seed_mass = atof(e);
-  if ((e = getenv("FARGO_FORMATION_SWEEP"))) sweep = atof(e);
+  if ((e = getenv("FARGO_FORMATION_RHILL"))) rhill_factor = atof(e);
+  if ((e = getenv("FARGO_FORMATION_FRAC"))) gather_frac = atof(e);
   if ((e = getenv("FARGO_FORMATION_MREF"))) m_reference = atof(e);
   if ((e = getenv("FARGO_FORMATION_RMAX"))) r_max_cap = atof(e);
   if ((e = getenv("FARGO_GRAVITY_BOOST"))) boost = atof(e);
@@ -129,7 +139,8 @@ void FormationInit(void) {
   }
   if (!(r_max_cap > 0.0)) r_max_cap = 2.0*radius;
   if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0 && seed_mass >= 0.0 &&
-        sweep > 0.0 && m_reference > 0.0 && r_max_cap > cell_dr &&
+        rhill_factor > 0.0 && gather_frac > 0.0 && gather_frac <= 1.0 &&
+        m_reference > 0.0 && r_max_cap > cell_dr &&
         boost >= 1.0 && boost_range > 0.0 && boost_maxmass > 0.0 &&
         merge_radius > 0.0 && merge_vmax >= 0.0 && drag_time >= 0.0 && drag_maxmass > 0.0)) {
     mastererr("FORMATION invalid threshold, radius, rate, seed, sweep or boost\n");
@@ -148,9 +159,9 @@ void FormationInit(void) {
   enabled = 1;
   masterprint("FORMATION enabled: illustrative dust1 threshold %.3g, radius %.3g, rate %.3g, seed %.3g\n",
               (double)threshold, (double)radius, (double)rate, (double)seed_mass);
-  masterprint("FORMATION gather: every body, dm = %.4g * Sigma * r * dt, "
-              "r = %.4g*(m/%.3g)^(1/3) up to %.4g (cell %.5g)\n",
-              (double)sweep, (double)radius, (double)m_reference,
+  masterprint("FORMATION gather: every body takes %.3g of its capture disc per step, "
+              "r = %.3g x Hill radius, capped at %.4g (cell %.5g)\n",
+              (double)gather_frac, (double)rhill_factor,
               (double)r_max_cap, (double)cell_dr);
   if (drag_time > 0.0) masterprint("FORMATION drag: tau %.4g * (m/%.3g)^(1/3) for bodies <= %.3g\n",
                                    (double)drag_time, (double)m_reference, (double)drag_maxmass);
@@ -208,10 +219,17 @@ static real CellShare(real ru, real rv, real ha, real hb, real rd) {
    radius is the old fixed value, now assigned to a body of m_reference (a
    Jupiter mass). No lower floor: the overlap weighting makes a sub-cell disc
    meaningful, so a Vesta keeps a Vesta-sized reach. Capped above. */
-static real CaptureRadius(real m) {
+static real CaptureRadius(real m, real a) {
   real r;
-  if (!(m > 0.0)) return 0.0;
-  r = radius * (real)pow((double)(m / m_reference), 1.0 / 3.0);
+  if (!(m > 0.0) || !(a > 0.0)) return 0.0;
+  /* Hill radius: r_H = a (m / 3M*)^(1/3). Scaling with the orbital radius as well
+     as the mass is what the old fixed 0.07 did not do. */
+  r = rhill_factor * a * (real)pow((double)(m / (3.0*MSTAR)), 1.0 / 3.0);
+  /* RESOLUTION FLOOR. A seed mass has a Hill radius of 3.5e-4, twenty times smaller
+     than a cell, and a disc that small holds 0.6% of one cell: measured growth with
+     no floor was 2.3e-8 Msun over 60 orbits, i.e. nothing. One cell is the smallest
+     reach the grid can honour, so it is the floor. */
+  if (r < cell_dr) r = cell_dr;
   if (r > r_max_cap) r = r_max_cap;
   return r;
 }
@@ -295,9 +313,9 @@ static void FormationGather(int body, real dt) {
   fd = Fluids[1]->Density; fx = Fluids[1]->Vx; fy = Fluids[1]->Vy;
   rho = fd->field_cpu; vphi = fx->field_cpu; vr = fy->field_cpu;
   xp = Sys->x[body]; yp = Sys->y[body];
-  rcap = CaptureRadius(mass);
+  rbody = (real)hypot((double)xp, (double)yp);   /* BEFORE the radius, which needs it */
+  rcap = CaptureRadius(mass, rbody);
   if (!(rcap > 0.0)) return;
-  rbody = (real)hypot((double)xp, (double)yp);
   j1 = WindowRadialFirst(rbody, rcap); j2 = WindowRadialLast(rbody, rcap);
   ibase = WindowAzimuthBase(xp, yp);
 
@@ -318,7 +336,8 @@ static void FormationGather(int body, real dt) {
     }
   }
   if (!(mdisc > 0.0)) return;
-  frac = sweep*dt/(3.14159265358979323846*rcap);
+  frac = gather_frac;              /* per coarse step, independent of the radius */
+  (void)dt;
   if (frac > 1.0) frac = 1.0;
   if (!(frac > 0.0)) return;
 

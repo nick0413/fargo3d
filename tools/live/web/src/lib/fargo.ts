@@ -585,7 +585,7 @@ export function paintOverlay(
       const amax = Math.max(1e-30, sortedA[Math.floor(0.97 * sortedA.length)]);
       const path = new Path2D();
       for (const q of pts) {
-        const len = 40 * Math.sqrt(Math.min(q.a / amax, 1));
+        const len = 24 * Math.sqrt(Math.min(q.a / amax, 1));
         if (len < 1.5) continue;                       /* too weak to read, leave it out */
         const x0 = CX + q.x * SCL, y0 = CY - q.y * SCL;
         const ax = q.ux * len, ay = q.uy * len;
