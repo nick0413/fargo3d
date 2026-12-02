@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define FORMATION_MAX_EMBRYOS 120
 #if FORMATION_MAX_EMBRYOS > MAXEXTRABODIES
@@ -28,6 +29,13 @@ static real merge_radius = 2.0e-3, merge_vmax = 0.0;
 /* gas drag on planetesimals: tau in code time, 0 = off */
 static real drag_time = 0.0, drag_maxmass = 1.0e-4;
 static real *gas_vx = NULL, *gas_vy = NULL;   /* fetched once per coarse step */
+/* timing probe: answers 'how much of the step is the CPU code' */
+static double t_gather = 0.0, t_merge = 0.0, t_birth = 0.0;
+static long   t_steps = 0;
+static double NowSec(void) {
+  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + 1e-9*(double)ts.tv_nsec;
+}
 static FILE *events;
 static double gravity_theta = 0.5, gravity_softening = 0.03;
 static double gravity_ax[MAX1D/6], gravity_ay[MAX1D/6];
@@ -378,10 +386,14 @@ static void FormationBirth(real elapsed) {
       real c = cell_cs[i], sn = cell_sn[i], r = ymed(j), x, y;
       real ratio = rho[i+j*Pitch_cpu+k*Stride_cpu] / mean;
       int p, near = 0;
+      /* Cheapest test first. The proximity loop over every body used to run for
+         every cell: 49152 cells x 121 bodies of hypot per step, 34 ms. Only a
+         cell that beats the running best can matter, so test that first. */
+      if (!(ratio > best)) continue;
       x = r*c; y = r*sn;
       for (p = 0; p < Sys->nb; p++)
-        if (hypot(x-Sys->x[p], y-Sys->y[p]) < 2.0*radius) near = 1;
-      if (!near && ratio > best) { best = ratio; best_i = i; best_j = j; }
+        if (hypot(x-Sys->x[p], y-Sys->y[p]) < 2.0*radius) { near = 1; break; }
+      if (!near) { best = ratio; best_i = i; best_j = j; }
     }
   }
   if (best_i < 0) { persistent = 0; return; }
@@ -563,8 +575,23 @@ void FormationCoarse(real elapsed) {
     gas_vx = Fluids[0]->Vx->field_cpu;
     gas_vy = Fluids[0]->Vy->field_cpu;
   }
-  for (i = 0; i < n; i++) { FormationGather(i, elapsed); FormationDrag(i, elapsed); }
+  {
+    double t0 = NowSec();
+    for (i = 0; i < n; i++) { FormationGather(i, elapsed); FormationDrag(i, elapsed); }
+    t_gather += NowSec() - t0;
+  }
   OUTPUT(Fluids[1]->Density);   /* the host copy is authoritative again */
-  FormationMerge();
-  if (embryo_count < FORMATION_MAX_EMBRYOS) FormationBirth(elapsed);
+  {
+    double t0 = NowSec();
+    FormationMerge();
+    t_merge += NowSec() - t0;
+  }
+  {
+    double t0 = NowSec();
+    if (embryo_count < FORMATION_MAX_EMBRYOS) FormationBirth(elapsed);
+    t_birth += NowSec() - t0;
+  }
+  if (++t_steps % 200 == 0)
+    masterprint("FORMATION timing: %ld steps, gather %.2f ms/step, merge %.2f, birth %.2f\n",
+                t_steps, 1e3*t_gather/t_steps, 1e3*t_merge/t_steps, 1e3*t_birth/t_steps);
 }

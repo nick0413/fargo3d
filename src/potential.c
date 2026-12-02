@@ -141,6 +141,7 @@ void Potential_cpu() {
 
 	for(n=0; n<nb; n++) {
 	  mp = mplanet[n]*taper;
+	  if (mp < PLANET_GAS_MIN_MASS) continue;   /* see define.h */
 	  
 
 	  planetdistance = sqrt(xplanet[n]*xplanet[n]+

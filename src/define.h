@@ -9,6 +9,15 @@
    formation sink) can add bodies without overrunning the array.
    Before 2026-12-02 the arrays were sized nb+1 and an 11th body
    silently overran them, failing at the 12th H2D copy. */
+/* Bodies lighter than this are not counted in the gas potential. Their pull on
+   the disc is of order 1e-5 of the star's, while Potential() costs
+   O(cells x planets) on every fine step, so with a swarm of planetesimals
+   this is the difference between ~500 ms and ~200 ms per coarse step.
+   They still feel the gas (FeelDisk) and each other (the formation tree). */
+#ifndef PLANET_GAS_MIN_MASS
+#define PLANET_GAS_MIN_MASS 3.0035e-6   /* one Earth mass */
+#endif
+
 #ifndef MAXEXTRABODIES
 #define MAXEXTRABODIES 128
 #endif
