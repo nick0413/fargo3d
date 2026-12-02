@@ -10,7 +10,7 @@
    Before 2026-12-02 the arrays were sized nb+1 and an 11th body
    silently overran them, failing at the 12th H2D copy. */
 #ifndef MAXEXTRABODIES
-#define MAXEXTRABODIES 24
+#define MAXEXTRABODIES 128
 #endif
 #define MAXPRIME 5000
 #define MAX_FIELDS 10

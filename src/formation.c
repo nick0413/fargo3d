@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FORMATION_MAX_EMBRYOS 20
+#define FORMATION_MAX_EMBRYOS 120
 #if FORMATION_MAX_EMBRYOS > MAXEXTRABODIES
 #error FORMATION_MAX_EMBRYOS exceeds the MAXEXTRABODIES slots in psys.c
 #endif
@@ -17,6 +17,11 @@ static real cell_dr = 0.0, cell_dphi = 0.0;
 /* non-physical encounter booster: gravity between two light bodies inside
    boost_range is multiplied by up to boost */
 static real boost = 1.0, boost_range = 0.05, boost_maxmass = 1.0e-4;
+/* merge rule: two bodies closer than merge_radius become one. merge_vmax is a
+   speed guard in code units; 0 means no speed limit at all, because a
+   collision is a geometric event, not a gravitationally bound one. */
+static int  merge_enabled = 1;
+static real merge_radius = 2.0e-3, merge_vmax = 0.0;
 static FILE *events;
 static double gravity_theta = 0.5, gravity_softening = 0.03;
 static double gravity_ax[MAX1D/6], gravity_ay[MAX1D/6];
@@ -85,6 +90,9 @@ void FormationInit(void) {
   if ((e = getenv("FARGO_GRAVITY_BOOST"))) boost = atof(e);
   if ((e = getenv("FARGO_GRAVITY_BOOST_RANGE"))) boost_range = atof(e);
   if ((e = getenv("FARGO_GRAVITY_BOOST_MAXMASS"))) boost_maxmass = atof(e);
+  if ((e = getenv("FARGO_FORMATION_MERGE"))) merge_enabled = atoi(e) != 0;
+  if ((e = getenv("FARGO_FORMATION_MERGE_RADIUS"))) merge_radius = atof(e);
+  if ((e = getenv("FARGO_FORMATION_MERGE_VMAX"))) merge_vmax = atof(e);
   if ((e = getenv("FARGO_FORMATION_GRAVITY"))) gravity_enabled = atoi(e) != 0;
   if ((e = getenv("FARGO_GRAVITY_THETA"))) gravity_theta = atof(e);
   if ((e = getenv("FARGO_GRAVITY_SOFTENING"))) gravity_softening = atof(e);
@@ -97,7 +105,8 @@ void FormationInit(void) {
   if (!(r_max_cap > 0.0)) r_max_cap = 2.0*radius;
   if (!(threshold > 1.0 && radius > 0.0 && rate > 0.0 && seed_mass >= 0.0 &&
         sweep > 0.0 && m_reference > 0.0 && r_max_cap > cell_dr &&
-        boost >= 1.0 && boost_range > 0.0 && boost_maxmass > 0.0)) {
+        boost >= 1.0 && boost_range > 0.0 && boost_maxmass > 0.0 &&
+        merge_radius > 0.0 && merge_vmax >= 0.0)) {
     mastererr("FORMATION invalid threshold, radius, rate, seed, sweep or boost\n");
     prs_exit(1);
   }
@@ -117,6 +126,9 @@ void FormationInit(void) {
               "r = %.4g*(m/%.3g)^(1/3) up to %.4g (cell %.5g)\n",
               (double)sweep, (double)radius, (double)m_reference,
               (double)r_max_cap, (double)cell_dr);
+  if (merge_enabled) masterprint("FORMATION merge: bodies closer than %.4g become one, %s\n",
+                                  (double)merge_radius,
+                                  merge_vmax > 0.0 ? "speed guard on" : "no speed limit");
   masterprint("FORMATION capacity: %d embryos plus %d configured bodies\n",
               FORMATION_MAX_EMBRYOS, Sys->nb);
 }
@@ -351,11 +363,74 @@ static void FormationBirth(real elapsed) {
   fflush(events);
 }
 
-/* Every body gathers, planet 0 included, then at most one new birth per step.
-   Existing bodies are excluded by the same separation test as initial planets. */
+/* Drop body k from the arrays, shifting the tail down. Sys->nb shrinks. */
+static void RemoveBody(int k) {
+  int p;
+  for (p = k; p < Sys->nb - 1; p++) {
+    Sys->x[p] = Sys->x[p+1];   Sys->y[p] = Sys->y[p+1];   Sys->z[p] = Sys->z[p+1];
+    Sys->vx[p] = Sys->vx[p+1]; Sys->vy[p] = Sys->vy[p+1]; Sys->vz[p] = Sys->vz[p+1];
+    Sys->mass[p] = Sys->mass[p+1]; Sys->acc[p] = Sys->acc[p+1];
+    Sys->FeelDisk[p] = Sys->FeelDisk[p+1]; Sys->FeelOthers[p] = Sys->FeelOthers[p+1];
+  }
+  Sys->nb--;
+}
+
+/* Perfectly inelastic: keep the lower index, take the total mass, the
+   centre-of-mass position and the momentum-weighted velocity. Mass and momentum
+   are conserved exactly; the impact energy is discarded, which is why the
+   population cools faster than a real collisional cascade would. */
+static void MergeBodies(int i, int j) {
+  real mi = Sys->mass[i], mj = Sys->mass[j], m = mi + mj;
+  real xi = Sys->x[i], yi = Sys->y[i], vxi = Sys->vx[i], vyi = Sys->vy[i];
+  if (!(m > 0.0)) return;
+  Sys->x[i]  = (mi*xi + mj*Sys->x[j])/m;
+  Sys->y[i]  = (mi*yi + mj*Sys->y[j])/m;
+  Sys->vx[i] = (mi*vxi + mj*Sys->vx[j])/m;
+  Sys->vy[i] = (mi*vyi + mj*Sys->vy[j])/m;
+  Sys->mass[i] = m;
+  fprintf(events, "%.17g merge %d %.17g %.17g %.17g %.17g 0 0 0 0 0 0 0 0\n",
+          (double)PhysicalTime, i, (double)mj, (double)m,
+          (double)Sys->x[i], (double)Sys->y[i]);
+  masterprint("FORMATION merge: body %d absorbed %d, mass %.8g at t %.8g\n",
+              i, j, (double)m, (double)PhysicalTime);
+  RemoveBody(j);
+  /* embryo_count is NOT decremented: the cap counts planetesimals born, so a
+     closed population can only shrink once the cap is reached. */
+  gravity_cached = 0;      /* the cached accelerations refer to the old body list */
+  fflush(events);
+}
+
+/* Any pair closer than merge_radius becomes one body, whatever its speed:
+   a collision is a geometric event, and real impacts such as Theia-Earth
+   arrived faster than escape speed. merge_vmax > 0 adds an optional speed
+   guard for tuning. Runs until no pair is left inside the radius. */
+static void FormationMerge(void) {
+  int i, j, changed;
+  if (!enabled || !merge_enabled) return;
+  do {
+    changed = 0;
+    for (i = 0; i < Sys->nb && !changed; i++)
+      for (j = i + 1; j < Sys->nb && !changed; j++) {
+        real d = (real)hypot((double)(Sys->x[i]-Sys->x[j]), (double)(Sys->y[i]-Sys->y[j]));
+        real vrel;
+        if (!(d < merge_radius)) continue;
+        if (merge_vmax > 0.0) {
+          vrel = (real)hypot((double)(Sys->vx[i]-Sys->vx[j]), (double)(Sys->vy[i]-Sys->vy[j]));
+          if (vrel > merge_vmax) continue;
+        }
+        MergeBodies(i, j);
+        changed = 1;
+      }
+  } while (changed);
+}
+
+/* Every body gathers, planet 0 included; then pairs inside the merge radius
+   become one body; then at most one new birth per step. Existing bodies are
+   excluded from birth by the same separation test as initial planets. */
 void FormationCoarse(real elapsed) {
   int i, n = Sys->nb;
   if (!enabled) return;
   for (i = 0; i < n; i++) FormationGather(i, elapsed);
+  FormationMerge();
   if (embryo_count < FORMATION_MAX_EMBRYOS) FormationBirth(elapsed);
 }

@@ -78,6 +78,39 @@ sink, not self-gravity or a resolved particle-collapse model. The sink
 approximates velocity on a staggered grid and relocates mass to a point, so it
 is not an exact angular-momentum-conserving model.
 
+## Merging
+
+`FARGO_FORMATION_MERGE` (default 1) makes any two bodies closer than
+`FARGO_FORMATION_MERGE_RADIUS` (default 2e-3) into one. There is no velocity
+condition by default: `FARGO_FORMATION_MERGE_VMAX` defaults to 0, meaning no
+speed limit at all.
+
+That is deliberate. A collision is a geometric event — a body that passes inside
+the merge radius at five times the escape speed hits just as surely as one that
+drops in slowly, and real giant impacts such as Theia-Earth arrived at about the
+escape speed, not below it. The earlier design tested gravitational binding,
+which answers a different question: whether the pair would stay together, not
+whether it collided.
+
+The merge is perfectly inelastic. The lower index survives, with the total mass,
+the centre-of-mass position and the momentum-weighted velocity; the other body
+is dropped and the arrays shift down. Mass and momentum are conserved exactly —
+measured over a 60-orbit run, initial mass plus everything gathered equals the
+mass held at the end to ten significant digits. The impact energy is discarded,
+so the population cools faster than a real collisional cascade would. Note also
+that 2e-3 is about 200 times the true physical radius of an Earth-mass body
+(9e-6 in code units): the merge radius is a resolution proxy, not a size.
+
+`embryo_count` counts planetesimals born, not bodies alive, so once the cap is
+reached the population is closed and merges only shrink it. Because the keeper
+keeps the lower index, the `bigplanetN.dat` files of higher indices stop being
+updated after a merge; the `merge` row in the ledger is the authority on what
+happened, and it carries the absorbed mass in the `dm` column.
+
+Measured 2026-12-02, 120 planetesimals, 60 orbits, merge radius 2e-3: 41 merges,
+121 bodies down to 80, median 1.28 Earth masses, largest planetesimal 2.85 Earth
+masses, Jupiter 342 Earth masses and never involved in a merge.
+
 ## Encounter boost
 
 A deliberately non-physical switch drives planetesimals into encounters.
