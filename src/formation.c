@@ -32,6 +32,7 @@ static real *cell_cs = NULL, *cell_sn = NULL;
    pairs both below maxmass, which now reaches Saturn so a growing giant does
    not lose the boost while it is still accreting. */
 static real boost = 10.0, boost_range = 0.06, boost_maxmass = 3.0e-4;
+static int probe_sites = 0;   /* FARGO_FORMATION_PROBE=1 prints the birth-cell ratios */
 /* merge rule: two bodies closer than merge_radius become one. merge_vmax is a
    speed guard in code units; 0 means no speed limit at all, because a
    collision is a geometric event, not a gravitationally bound one. */
@@ -121,6 +122,7 @@ void FormationInit(void) {
   if ((e = getenv("FARGO_FORMATION_MERGE_VMAX"))) merge_vmax = atof(e);
   if ((e = getenv("FARGO_FORMATION_DRAG"))) drag_time = atof(e);
   if ((e = getenv("FARGO_FORMATION_DRAG_MAXMASS"))) drag_maxmass = atof(e);
+  if ((e = getenv("FARGO_FORMATION_PROBE"))) probe_sites = atoi(e) != 0;
   if ((e = getenv("FARGO_FORMATION_GRAVITY"))) gravity_enabled = atoi(e) != 0;
   if ((e = getenv("FARGO_GRAVITY_THETA"))) gravity_theta = atof(e);
   if ((e = getenv("FARGO_GRAVITY_SOFTENING"))) gravity_softening = atof(e);
@@ -483,6 +485,29 @@ static void FormationBirth(real elapsed) {
     Sys->vx[embryo] = dpx/dm; Sys->vy[embryo] = dpy/dm; Sys->vz[embryo] = 0.0;
     Sys->mass[embryo] = dm; Sys->acc[embryo] = 0.0;
     Sys->FeelDisk[embryo] = NO; Sys->FeelOthers[embryo] = NO;
+    /* INSTRUMENT: what the birth cell actually looks like in every fluid, at the
+       moment of the decision, each against its own radial row mean. This answers
+       "are planetesimals born in dust or in gas" from the model rather than from
+       a dump one orbit away. */
+    if (probe_sites) {
+      int f, q, jj, ii;
+      real rb2 = (real)hypot((double)xp, (double)yp);
+      jj = (int)floor((double)((rb2 - ymed(NGHY))/cell_dr)) + NGHY;
+      if (jj < NGHY) jj = NGHY;
+      if (jj > Ny + NGHY - 1) jj = Ny + NGHY - 1;
+      ii = (int)floor((double)((atan2((double)yp, (double)xp) - xmed(NGHX))/cell_dphi)) + NGHX;
+      ii = ((((ii - NGHX) % Nx) + Nx) % Nx) + NGHX;
+      for (f = 0; f < NFLUIDS; f++) INPUT(Fluids[f]->Density);
+      masterprint("FORMATION birthsite r %.3f phi %.3f :", (double)rb2, (double)atan2((double)yp, (double)xp));
+      for (f = 0; f < NFLUIDS; f++) {
+        real *dd = Fluids[f]->Density->field_cpu, rowmean = 0.0, val;
+        for (q = NGHX; q < Nx + NGHX; q++) rowmean += dd[q+jj*Pitch_cpu+k*Stride_cpu];
+        rowmean /= Nx;
+        val = rowmean > 0.0 ? dd[ii+jj*Pitch_cpu+k*Stride_cpu]/rowmean : 0.0;
+        masterprint("  f%d %.2f", f, (double)val);
+      }
+      masterprint("\n");
+    }
     fprintf(events, "%.17g birth %d %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g 0 0 %.17g %.17g\n",
             (double)PhysicalTime, embryo, (double)dm, (double)dm, (double)xp, (double)yp,
             (double)dpx, (double)dpy, (double)before, (double)after,
