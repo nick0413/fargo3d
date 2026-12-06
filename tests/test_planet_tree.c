@@ -19,17 +19,17 @@ int main(void) {
     double dx=x[j]-x[i],dy=y[j]-y[i],r2=dx*dx+dy*dy+eps*eps;
     double c=m[j]/(r2*sqrt(r2)); exactx[i]+=c*dx; exacty[i]+=c*dy;
   }
-  assert(planet_tree_accel(N,x,y,m,1,0,eps,ax,ay));
+  assert(planet_tree_accel(N,x,y,m,1,0,eps,1.0,0.0,0.0,ax,ay));
   for(i=0;i<N;i++) assert(hypot(ax[i]-exactx[i],ay[i]-exacty[i])<1e-12);
-  assert(planet_tree_accel(N,x,y,m,1,0.5,eps,ax,ay));
+  assert(planet_tree_accel(N,x,y,m,1,0.5,eps,1.0,0.0,0.0,ax,ay));
   for(i=0;i<N;i++) { err+=pow(ax[i]-exactx[i],2)+pow(ay[i]-exacty[i],2); sum+=pow(exactx[i],2)+pow(exacty[i],2); }
   printf("Barnes-Hut RMS relative force error: %.4g\n",sqrt(err/sum));
   assert(sqrt(err/sum)<0.015);
   x[0]=x[1]=0; y[0]=y[1]=0;
-  assert(planet_tree_accel(2,x,y,m,1,0.5,eps,ax,ay));
+  assert(planet_tree_accel(2,x,y,m,1,0.5,eps,1.0,0.0,0.0,ax,ay));
   assert(ax[0]==0 && ay[0]==0 && ax[1]==0 && ay[1]==0);
   x[1]=1; m[0]=2; m[1]=3;
-  assert(planet_tree_accel(2,x,y,m,1,0.5,eps,ax,ay));
+  assert(planet_tree_accel(2,x,y,m,1,0.5,eps,1.0,0.0,0.0,ax,ay));
   assert(ax[0]>0 && ax[1]<0 && fabs(m[0]*ax[0]+m[1]*ax[1])<1e-12);
   puts("PASS: direct reference, approximate forces, coincident and mutual pairs");
 }
