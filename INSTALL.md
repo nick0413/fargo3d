@@ -3,7 +3,9 @@
 This fork adds a live frame emitter, a planet accretion sink with a budget diagnostic, a browser
 viewer, and an opt-in educational dust-to-planetesimal formation model to upstream FARGO3D
 (commit `f205466`). These additions are inactive until enabled. For the multifluid formation
-demo, build, controls and limitations, see [the formation guide](tools/live/FORMATION.md).
+demo, build, controls and limitations, see [the formation guide](tools/live/FORMATION.md);
+for the frame format and the TCP connection that carries it, see
+`contract/fargo-control-v1.md` and `contract/fargo-control-transport.md`.
 
 Everything below runs from the repository root. Nothing outside the clone is required except a
 C/C++ toolchain, CUDA, and (for the viewer) Python 3, node and npm.
@@ -20,11 +22,34 @@ C/C++ toolchain, CUDA, and (for the viewer) Python 3, node and npm.
 | node + npm | only for the browser UI | `npm --version` |
 | python3, numpy, matplotlib, ffmpeg | only for `plot_disk.py` | `ffmpeg -version` |
 
+Check the compiler **version**, not just its presence: CUDA 13 refuses a host compiler newer
+than GCC 15, and GCC 15 and later need a C-standard flag or the host files will not compile.
+§2 gives the recipe for both, and the plain command for an older toolchain.
+
 `scripts/make.py` must run on Python 3. This fork contains that fix; upstream at `f205466` does not.
 
 ---
 
 ## 2. Build
+
+### On a current toolchain (GCC 15+, CUDA 13) — verified recipe
+
+```bash
+export PATH=/usr/local/cuda/bin:$PATH
+make SETUP=fargo PARALLEL=0 GPU=1 BIGMEM=1 \
+  NVCC="nvcc -allow-unsupported-compiler" \
+  CC="gcc -std=gnu17"
+```
+
+This was run from a fresh clone on Fedora 44 with GCC 16.2.1 and CUDA 13.3 on 2026-12-06 and
+produces a working binary. The two overrides each fix one real failure; neither is cosmetic:
+
+| Failure without it | Cause | Override |
+|---|---|---|
+| `#error -- unsupported GNU version! gcc versions later than 15 are not supported!` from `/usr/local/cuda/include/crt/host_config.h` | CUDA 13 refuses any host compiler newer than GCC 15 | `NVCC="nvcc -allow-unsupported-compiler"` |
+| `error: too many arguments to function 'MPI_Init'`, then the same for `MPI_Comm_rank`, `MPI_Barrier`, `MPI_Allreduce` and the rest — a hundred lines of host `.c` failures | GCC 15 and later default to C23, where `void f()` declares a function taking **no** arguments. `src/mpi_dummy.h` declares the MPI stubs in that old style | `CC="gcc -std=gnu17"` (or `-std=gnu11`) |
+
+On an older toolchain — GCC 14 or earlier, CUDA 12 — the plain command is enough:
 
 ```bash
 make SETUP=fargo PARALLEL=0 GPU=1 BIGMEM=1
@@ -64,6 +89,11 @@ nothing; a slow reader loses frames rather than slowing the solver. Cost measure
 384x128.
 
 `-k` keeps the per-rank dump suffix, which the seek feature needs.
+
+The connection itself — how the socket is set up, why only one client is served, how a slow
+reader is handled, and what a reader must do — is documented in
+[the transport guide](contract/fargo-control-transport.md). Section 6 below shows how to
+confirm frames are arriving.
 
 ### Accretion sink (`src/accretion.c`)
 
@@ -121,6 +151,13 @@ Every path comes from the clone, the environment, or an argument:
 | `FARGO_PAR` | parameter file the demo starts from | `<repo>/setups/fargo/fargo_test.par` |
 | `PORT` / `CPORT` | HTTP port / emitter port | `8088` / `9100` |
 | `MAXORBITS` | stop the simulation after this many orbits | `60` |
+| `NTOT` / `NINTERM` | coarse steps to run / coarse steps between dumps | `12000` / `10` |
+| `PLANETS` | planet config to use | the par's own |
+
+`start_demo.sh` requires the UI bundle and stops with `no UI bundle at ... - run
+tools/live/build_web.sh` if it is missing. You do not need the bundle to watch frames:
+`python3 tools/live/live_view.py` starts the relay on its own — it waits for an emitter and
+serves `/frame` and `/meta`, and only the page itself is missing.
 
 `live_view.py --help` lists the same options as flags. The relay reads `Ninterm`, `DT` and
 `OmegaFrame` from the par, so seek aims at the right output without you repeating them.
@@ -143,7 +180,57 @@ and the file size gives float32 against float64. The default codec is `libx264`;
 
 ---
 
-## 6. What this fork does not do
+## 6. Checking that it works
+
+Three checks, in increasing cost. All of them were run against this tree on 2026-12-06.
+
+**No binary, no GPU — the relay's own unit checks:**
+
+```bash
+python3 tests/test_live_f16.py      # PASS: scaled f16 storage halves field bytes ...
+python3 tests/test_live_buffer.py   # PASS: history retains the first frame ...
+```
+
+**The Barnes-Hut gravity check — standalone C, about a second:**
+
+```bash
+gcc -O2 -std=c11 -Isrc tests/test_planet_tree.c src/planet_tree.c -lm -o /tmp/test-planet-tree
+/tmp/test-planet-tree               # Barnes-Hut RMS relative force error: 0.01141
+```
+
+**The emitter — start the simulation and read one frame header:**
+
+```bash
+FARGO_CONTROL_PORT=9100 timeout 20 ./fargo3d -k setups/fargo/fargo_test.par > /tmp/fargo-live.log 2>&1 &
+grep -m1 CONTROL /tmp/fargo-live.log
+python3 - <<'EOF'
+import socket, struct
+s = socket.create_connection(("127.0.0.1", 9100), timeout=15)
+h = b""
+while len(h) < 80:
+    c = s.recv(80 - len(h))
+    assert c, "emitter closed"
+    h += c
+magic, ver, flags, frame_id, dropped, nx, ny, nz, nfields = struct.unpack("<4sHHIIIIII", h[:32])
+t, theta, omega, dt = struct.unpack("<dddd", h[32:64])
+print(magic, "v%d" % ver, "%dx%d" % (nx, ny), nfields, "fields", "t=%.3f" % t)
+EOF
+```
+
+Expected: `CONTROL listening on 127.0.0.1:9100`, then
+`b'FG3D' v1 384x128 3 fields t=0.478`. If the second line never appears, the emitter is
+dormant — check that `FARGO_CONTROL_PORT` was set and that the log does not say
+`CONTROL: bind(9100) failed`.
+
+**The remaining tests** in `tests/` drive a built binary and are slower:
+`test_control_multifluid.py` needs a multifluid build as `./fargo3d`,
+`test_gravity_inactive.py` needs `FARGO_OLD_BIN` pointing at an older executable,
+`test_dropdowns.py` needs a relay already serving on `:8088`, and `test_orbits.cjs` needs
+node.
+
+---
+
+## 7. What this fork does not do
 
 Read `REVIEW-2026-11-11.md` for the full list. The three that matter most:
 
