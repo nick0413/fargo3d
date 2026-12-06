@@ -4,6 +4,10 @@ Status: frame layout FROZEN. Message set provisional (phase 2).
 Producers: `tools/live/live_view.py` (bridge, reads dump files) today; `src/control.c` (in-process) in phase 3.
 Consumers: the browser viewer today, Unity later. **The consumer must not change when the producer does.**
 
+This file specifies the bytes. The connection that carries them — socket setup, single client,
+drop policy, and what a reader must do — is specified in
+[`fargo-control-transport.md`](fargo-control-transport.md).
+
 ## 1. Frame (binary, little-endian)
 
 Fixed header, 80 bytes. Then the planet block. Then the payload.
